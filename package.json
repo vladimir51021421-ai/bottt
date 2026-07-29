@@ -1,0 +1,43 @@
+{
+  "name": "digital-farmer",
+  "version": "1.0.0",
+  "description": "Autonomous Minecraft farming agent",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "test": "vitest run",
+    "lint": "eslint src/**/*.js tests/**/*.js",
+    "type-check": "tsc --noEmit",
+    "dep-check": "depcruise src",
+    "knip": "knip",
+    "verify": "npm run lint && npm run type-check && npm run test"
+  },
+  "dependencies": {
+    "dotenv": "16.4.5",
+    "joi": "17.13.3",
+    "minecraft-data": "^3.112.0",
+    "mineflayer": "^4.37.1",
+    "mineflayer-pathfinder": "^2.4.5",
+    "vec3": "0.1.10",
+    "winston": "3.13.0"
+  },
+  "devDependencies": {
+    "@types/node": "20.14.9",
+    "dependency-cruiser": "16.3.0",
+    "eslint": "8.57.0",
+    "eslint-plugin-import": "2.29.1",
+    "knip": "5.21.1",
+    "typescript": "5.5.2",
+    "vitest": "1.6.0"
+  },
+  "keywords": [
+    "minecraft",
+    "bot",
+    "farming",
+    "automation"
+  ],
+  "author": "",
+  "license": "MIT"
+}

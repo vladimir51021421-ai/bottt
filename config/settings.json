@@ -1,0 +1,38 @@
+{
+  "bot": {
+    "username": "DigitalFarmer",
+    "host": "localhost",
+    "port": 25565,
+    "auth": "microsoft",
+    "version": "1.20.4"
+  },
+  "logger": {
+    "level": "info",
+    "saveToFile": true
+  },
+  "memory": {
+    "storagePath": "./memory",
+    "autoSave": true,
+    "saveInterval": 60000
+  },
+  "farming": {
+    "enabled": true,
+    "cropTypes": ["wheat", "carrot", "potato"],
+    "replantImmediately": true
+  },
+  "combat": {
+    "enabled": true,
+    "fleeFromHostile": true,
+    "attackDistance": 4
+  },
+  "humanity": {
+    "enabled": true,
+    "randomDelayMin": 100,
+    "randomDelayMax": 500,
+    "lookAroundChance": 0.1
+  },
+  "navigation": {
+    "maxPathLength": 100,
+    "timeout": 30000
+  }
+}

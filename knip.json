@@ -1,0 +1,11 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema.json",
+  "entry": ["src/index.js", "tests/manual/spike-farm.js"],
+  "project": ["src/**/*.js", "tests/**/*.js"],
+  "ignoreDependencies": [
+    "prismarine-block",
+    "prismarine-item",
+    "prismarine-entity",
+    "minecraft-data"
+  ]
+}
