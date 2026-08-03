@@ -3,11 +3,20 @@
  * @description Unit-тесты для интеграции с LM Studio
  */
 
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { LMStudioClient } from '../../src/llm/LMStudioClient.js';
 import { ChatCommandHandler } from '../../src/cli/ChatCommandHandler.js';
 
 describe('LMStudio Integration', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
   it('LMStudioClient ask should format request and return reply', async () => {
     const mockFetch = vi.fn().mockResolvedValue({
       ok: true,
@@ -33,7 +42,8 @@ describe('LMStudio Integration', () => {
     const mockBot = /** @type {any} */ ({
       username: 'DigitalFarmer',
       chat: vi.fn(),
-      on: vi.fn()
+      on: vi.fn(),
+      removeAllListeners: vi.fn()
     });
 
     const handler = new ChatCommandHandler(mockBot, /** @type {any} */ ({}), undefined, 'MyNick');
@@ -41,6 +51,13 @@ describe('LMStudio Integration', () => {
     expect(handler.isAuthorized('Stranger')).toBe(false);
 
     handler.sendChatChunks('А'.repeat(300));
+    
+    // Продвигаем таймеры на 2 секунды (достаточно для 2 сообщений с cooldown 600ms)
+    await vi.advanceTimersByTimeAsync(2000);
+    
     expect(mockBot.chat).toHaveBeenCalledTimes(2);
+    
+    // Очищаем interval чтобы избежать утечки
+    handler.unbind();
   });
 });

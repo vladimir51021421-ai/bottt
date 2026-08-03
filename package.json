@@ -15,7 +15,10 @@
     "verify": "npm run lint && npm run type-check && npm run test"
   },
   "dependencies": {
+    "@types/express": "^5.0.6",
+    "better-sqlite3": "^13.0.2",
     "dotenv": "16.4.5",
+    "express": "^5.2.1",
     "joi": "17.13.3",
     "minecraft-data": "^3.112.0",
     "mineflayer": "^4.37.1",
@@ -24,6 +27,7 @@
     "winston": "3.13.0"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
     "@types/node": "20.14.9",
     "dependency-cruiser": "16.3.0",
     "eslint": "8.57.0",

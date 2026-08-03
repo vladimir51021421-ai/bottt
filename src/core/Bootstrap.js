@@ -1,12 +1,12 @@
 /**
  * @file Bootstrap.js
- * @description Создание зависимостей в строгом порядке и запуск приложения
+ * @description Enterprise-grade Bootstrap с ServiceRegistry и Graceful Shutdown
  */
 
 import { ConfigLoader } from '../config/ConfigLoader.js';
 import { Logger } from '../logger/Logger.js';
 import { EventBus } from './EventBus.js';
-import { DependencyContainer } from './DependencyContainer.js';
+import { ServiceRegistry } from './ServiceRegistry.js';
 import { Lifecycle, LIFECYCLE_STATES } from './Lifecycle.js';
 import { ShutdownManager } from './ShutdownManager.js';
 import { HealthMonitor } from './HealthMonitor.js';
@@ -14,7 +14,6 @@ import { BotClient } from '../bot/Client.js';
 import { BotEvents } from '../bot/Events.js';
 import { ReconnectStrategy } from '../bot/Reconnect.js';
 import { EVENTS } from '../config/constants.js';
-
 import { BotCore } from './BotCore.js';
 
 export class Bootstrap {
@@ -23,94 +22,136 @@ export class Bootstrap {
    * @private
    */
   static _buildContainer() {
-    const container = new DependencyContainer();
+    const registry = new ServiceRegistry();
 
+    // 1. Конфигурация
     const config = new ConfigLoader().load();
-    container.register('config', config);
+    registry.register('config', config, { priority: 0 });
 
+    // 2. Логгер
     const logger = new Logger(config.logger);
-    container.register('logger', logger);
+    registry.register('logger', logger, { priority: 1 });
 
+    // 3. EventBus
     const eventBus = new EventBus(logger.child('EventBus'));
-    container.register('eventBus', eventBus);
+    registry.register('eventBus', eventBus, { priority: 2 });
 
+    // 4. Lifecycle
     const lifecycle = new Lifecycle(eventBus, logger.child('Lifecycle'));
-    container.register('lifecycle', lifecycle);
+    registry.register('lifecycle', lifecycle, { priority: 3 });
 
+    // 5. ShutdownManager
     const shutdownManager = new ShutdownManager(eventBus, logger.child('ShutdownManager'));
     shutdownManager.setupSignalHandlers();
-    container.register('shutdownManager', shutdownManager);
+    registry.register('shutdownManager', shutdownManager, { priority: 4 });
 
-    const healthMonitor = new HealthMonitor(shutdownManager, logger.child('HealthMonitor'));
-    container.register('healthMonitor', healthMonitor);
+    // 6. HealthMonitor
+    const healthMonitor = new HealthMonitor(
+      shutdownManager, 
+      logger.child('HealthMonitor'),
+      eventBus,
+      config.health
+    );
+    registry.register('healthMonitor', healthMonitor, { priority: 5 });
 
+    // 7. BotClient
     const botClient = new BotClient(config.bot, logger.child('BotClient'), eventBus);
-    container.register('botClient', botClient);
+    registry.register('botClient', botClient, { priority: 10 });
 
-    const reconnectStrategy = new ReconnectStrategy(shutdownManager, logger.child('Reconnect'));
-    container.register('reconnectStrategy', reconnectStrategy);
+    // 8. ReconnectStrategy
+    const reconnectStrategy = new ReconnectStrategy(shutdownManager, logger.child('Reconnect'), botClient);
+    registry.register('reconnectStrategy', reconnectStrategy, { priority: 11 });
 
-    return container;
+    return registry;
   }
 
+  /**
+   * Запуск приложения
+   */
   static async start() {
-    const container = Bootstrap._buildContainer();
-    /** @type {Logger} */
-    const logger = container.get('logger');
-    /** @type {EventBus} */
-    const eventBus = container.get('eventBus');
-    /** @type {Lifecycle} */
-    const lifecycle = container.get('lifecycle');
-    /** @type {ShutdownManager} */
-    const shutdownManager = container.get('shutdownManager');
-    /** @type {HealthMonitor} */
-    const healthMonitor = container.get('healthMonitor');
-    /** @type {BotClient} */
-    const botClient = container.get('botClient');
-    /** @type {ReconnectStrategy} */
-    const reconnectStrategy = container.get('reconnectStrategy');
+    const registry = Bootstrap._buildContainer();
+    
+    const logger = registry.get('logger');
+    const eventBus = registry.get('eventBus');
+    const lifecycle = registry.get('lifecycle');
+    const shutdownManager = registry.get('shutdownManager');
+    const healthMonitor = registry.get('healthMonitor');
+    const botClient = registry.get('botClient');
+    const reconnectStrategy = registry.get('reconnectStrategy');
+    const config = registry.get('config');
 
-    shutdownManager.registerHandler(() => {
+    // Подписка healthMonitor на события прогресса
+    const progressEvents = [
+      'plan:start', 'plan:step', 'plan:complete',
+      'agent:goal_selected', 'agent:tick',
+      EVENTS.BOT_SPAWN, EVENTS.BOT_RESPAWN
+    ];
+    
+    for (const event of progressEvents) {
+      eventBus.onEvent(event, () => healthMonitor.touch());
+    }
+
+    // Heartbeat на любое событие бота
+    eventBus.onEvent(EVENTS.BOT_LOGIN, () => healthMonitor.heartbeat());
+
+    // Регистрация shutdown handlers
+    shutdownManager.registerHandler(async () => {
+      logger.info('[Bootstrap] Shutting down services...');
       healthMonitor.stop();
       botClient.disconnect();
+    }, { name: 'core_shutdown', priority: 10 });
+
+    // Обработка дисконнектов
+    eventBus.onEvent(EVENTS.BOT_KICKED, (data) => {
+      reconnectStrategy.handleDisconnect(`kicked: ${data?.reason}`);
+    });
+    
+    eventBus.onEvent(EVENTS.BOT_DISCONNECT, (data) => {
+      reconnectStrategy.handleDisconnect(`disconnect: ${data?.reason}`);
     });
 
-    eventBus.onEvent(EVENTS.BOT_KICKED, (data) => reconnectStrategy.handleDisconnect(`kicked: ${data?.reason}`));
-    eventBus.onEvent(EVENTS.BOT_DISCONNECT, (data) => reconnectStrategy.handleDisconnect(`disconnect: ${data?.reason}`));
-
+    // Переходы состояния
     lifecycle.transitionTo(LIFECYCLE_STATES.INIT);
     lifecycle.transitionTo(LIFECYCLE_STATES.CONNECTING);
 
     try {
+      // Подключение бота
       const bot = await botClient.connect();
-      container.register('bot', bot);
+      registry.register('bot', bot, { priority: 20 });
 
-      new BotEvents(bot, eventBus, logger.child('BotEvents')).bind();
+      // Привязка событий бота
+      const botEvents = new BotEvents(bot, eventBus, logger.child('BotEvents'));
+      botEvents.bind();
+      registry.register('botEvents', botEvents, { priority: 21 });
 
-      const botCore = new BotCore(bot, container);
-      container.register('botCore', botCore);
+      // Создание BotCore
+      const botCore = new BotCore(bot, registry);
+      registry.register('botCore', botCore, { priority: 30 });
+      
+      // Запуск BotCore
       botCore.start();
 
-      shutdownManager.registerHandler(() => {
+      // Shutdown handler для BotCore
+      shutdownManager.registerHandler(async () => {
         botCore.stop();
-      });
+      }, { name: 'botcore_shutdown', priority: 20 });
 
+      // Запуск HealthMonitor
       healthMonitor.start();
+
+      // Финальные переходы
       lifecycle.transitionTo(LIFECYCLE_STATES.READY);
       lifecycle.transitionTo(LIFECYCLE_STATES.RUNNING);
 
       eventBus.emitEvent(EVENTS.APP_READY);
-      logger.info('Digital Farmer started and running.');
+      logger.info('🌾 Digital Farmer started and running.');
 
-      return container;
+      return registry;
+      
     } catch (err) {
-      const errObj = /** @type {Error} */ (err);
-      logger.fatal('Failed during bootstrap startup', { error: errObj.message });
+      logger.fatal('Failed during bootstrap startup', { error: err.message, stack: err.stack });
       lifecycle.transitionTo(LIFECYCLE_STATES.ERROR);
       await shutdownManager.gracefulExit(1, 'bootstrap_failure');
     }
   }
 }
-
-
-

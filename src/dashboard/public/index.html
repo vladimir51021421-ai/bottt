@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Digital Farmer AI - Control Dashboard</title>
+  <style>
+    :root {
+      --bg-dark: #0f172a;
+      --card-bg: #1e293b;
+      --accent: #38bdf8;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --success: #22c55e;
+      --danger: #ef4444;
+    }
+    body {
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      background: var(--bg-dark);
+      color: var(--text);
+      margin: 0;
+      padding: 20px;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #334155;
+      padding-bottom: 15px;
+      margin-bottom: 20px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 20px;
+    }
+    .card {
+      background: var(--card-bg);
+      border-radius: 12px;
+      padding: 20px;
+      box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+      border: 1px solid #334155;
+    }
+    .card h2 {
+      margin-top: 0;
+      font-size: 1.2rem;
+      color: var(--accent);
+    }
+    .status-badge {
+      display: inline-block;
+      padding: 4px 8px;
+      border-radius: 6px;
+      font-weight: bold;
+      font-size: 0.85rem;
+    }
+    .online { background: #15803d; color: #bbf7d0; }
+    .offline { background: #b91c1c; color: #fecaca; }
+    .stat-row {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 8px;
+    }
+    .inventory-list {
+      max-height: 200px;
+      overflow-y: auto;
+    }
+    .inventory-item {
+      display: flex;
+      justify-content: space-between;
+      padding: 6px 0;
+      border-bottom: 1px solid #334155;
+    }
+    .cmd-box {
+      display: flex;
+      gap: 10px;
+      margin-top: 10px;
+    }
+    input[type="text"] {
+      flex: 1;
+      padding: 10px;
+      border-radius: 6px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #fff;
+    }
+    button {
+      padding: 10px 16px;
+      border-radius: 6px;
+      border: none;
+      background: var(--accent);
+      color: #0f172a;
+      font-weight: bold;
+      cursor: pointer;
+    }
+    button:hover { opacity: 0.9; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>🤖 Digital Farmer AI</h1>
+    <div id="statusBadge" class="status-badge offline">OFFLINE</div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Состояние бота</h2>
+      <div class="stat-row"><span>Здоровье (HP):</span><strong id="botHp">-</strong></div>
+      <div class="stat-row"><span>Сытость (Food):</span><strong id="botFood">-</strong></div>
+      <div class="stat-row"><span>Позиция:</span><strong id="botPos">-</strong></div>
+      <div class="stat-row"><span>Время дня:</span><strong id="botTime">-</strong></div>
+    </div>
+
+    <div class="card">
+      <h2>Инвентарь</h2>
+      <div id="inventoryList" class="inventory-list">Загрузка...</div>
+    </div>
+
+    <div class="card">
+      <h2>Управление и Команды</h2>
+      <p>Отправить команду боту в чат:</p>
+      <div class="cmd-box">
+        <input type="text" id="cmdInput" placeholder="!status, !come, !follow...">
+        <button onclick="sendCommand()">Отправить</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Текущий план</h2>
+      <div id="currentPlan">—</div>
+    </div>
+
+    <div class="card" style="grid-column: 1 / -1;">
+      <h2>Живые логи</h2>
+      <div id="liveLogs" style="max-height:300px; overflow:auto; font-family: monospace; font-size:12px; white-space:pre-wrap;">Подключение...</div>
+    </div>
+  </div>
+
+  <script>
+    async function updateDashboard() {
+      try {
+        const res = await fetch('/api/status');
+        const status = await res.json();
+        const badge = document.getElementById('statusBadge');
+
+        if (status.online) {
+          badge.textContent = 'ONLINE (' + status.username + ')';
+          badge.className = 'status-badge online';
+          document.getElementById('botHp').textContent = status.health + ' / 20';
+          document.getElementById('botFood').textContent = status.food + ' / 20';
+          document.getElementById('botPos').textContent = `X: ${status.position.x}, Y: ${status.position.y}, Z: ${status.position.z}`;
+          document.getElementById('botTime').textContent = status.gameTime + ' ticks';
+        } else {
+          badge.textContent = 'OFFLINE';
+          badge.className = 'status-badge offline';
+        }
+
+        const invRes = await fetch('/api/inventory');
+        const items = await invRes.json();
+        const invList = document.getElementById('inventoryList');
+
+        if (items.length === 0) {
+          invList.innerHTML = '<em>Пусто</em>';
+        } else {
+          invList.innerHTML = items.map(i => `<div class="inventory-item"><span>${i.name}</span><strong>x${i.count}</strong></div>`).join('');
+        }
+      } catch (err) {
+        console.error('Failed to fetch dashboard data:', err);
+      }
+    }
+
+    async function sendCommand() {
+      const input = document.getElementById('cmdInput');
+      const cmd = input.value.trim();
+      if (!cmd) return;
+
+      await fetch('/api/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: cmd })
+      });
+
+      input.value = '';
+    }
+
+    setInterval(updateDashboard, 3000);
+    updateDashboard();
+
+    // SSE: subscribe to live events
+    try {
+      const es = new EventSource('/events');
+      const logsEl = document.getElementById('liveLogs');
+      const planEl = document.getElementById('currentPlan');
+
+      function appendLog(text) {
+        const time = new Date().toLocaleTimeString();
+        logsEl.textContent = `[${time}] ${text}\n` + logsEl.textContent;
+      }
+
+      es.addEventListener('plan:start', (e) => {
+        const d = JSON.parse(e.data || '{}');
+        appendLog(`PLAN START: ${JSON.stringify(d)}`);
+        planEl.textContent = 'Planning...';
+      });
+
+      es.addEventListener('plan:step', (e) => {
+        const d = JSON.parse(e.data || '{}');
+        appendLog(`PLAN STEP: ${JSON.stringify(d)}`);
+        if (d && d.skill) planEl.textContent = `Executing: ${d.skill} (${d.step + 1}/${d.total})`;
+      });
+
+      es.addEventListener('plan:complete', (e) => {
+        const d = JSON.parse(e.data || '{}');
+        appendLog(`PLAN COMPLETE: ${JSON.stringify(d)}`);
+        planEl.textContent = 'Idle';
+      });
+
+      es.addEventListener('agent:goal_selected', (e) => {
+        const d = JSON.parse(e.data || '{}');
+        appendLog(`GOAL: ${d.goal} plan: ${JSON.stringify(d.plan)}`);
+        planEl.textContent = `Goal: ${d.goal}`;
+      });
+
+      es.onopen = () => { appendLog('SSE connected'); };
+      es.onerror = () => { appendLog('SSE error or disconnected'); };
+    } catch (err) {
+      console.error('SSE failed', err);
+    }
+  </script>
+</body>
+</html>

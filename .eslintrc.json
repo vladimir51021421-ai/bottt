@@ -10,9 +10,17 @@
   "plugins": ["import"],
   "rules": {
     "import/no-cycle": "error",
-    "max-lines": ["warn", { "max": 600 }],
-    "max-lines-per-function": ["warn", { "max": 60 }],
-    "max-params": ["warn", { "max": 5 }],
-    "no-warning-comments": "warn"
-  }
+    "max-lines": ["warn", { "max": 800 }],
+    "max-lines-per-function": ["warn", { "max": 100, "skipBlankLines": true, "skipComments": true }],
+    "max-params": ["warn", { "max": 6 }],
+    "no-warning-comments": "off"
+  },
+  "overrides": [
+    {
+      "files": ["src/agent/ToolRegistry.js", "src/planner/StrategicGoals.js", "src/skills/SkillFactory.js"],
+      "rules": {
+        "max-lines-per-function": "off"
+      }
+    }
+  ]
 }

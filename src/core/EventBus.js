@@ -32,12 +32,44 @@ export class EventBus extends EventEmitter {
   }
 
   /**
-   * Подписка на событие
+   * Публикация отменяемого события
+   * @param {string} eventName 
+   * @param {Record<string, any>} [payload] 
+   * @returns {{ cancelled: boolean, payload: Record<string, any> }}
+   */
+  emitCancellableEvent(eventName, payload = {}) {
+    let cancelled = false;
+    const eventObj = {
+      ...payload,
+      cancel: () => {
+        cancelled = true;
+      },
+      get isCancelled() {
+        return cancelled;
+      }
+    };
+
+    const listeners = this.listeners(eventName);
+    for (const listener of listeners) {
+      if (cancelled) break;
+      listener(eventObj);
+    }
+
+    return { cancelled, payload: eventObj };
+  }
+
+  /**
+   * Подписка на событие с поддержкой приоритета
    * @param {string} eventName 
    * @param {(...args: any[]) => void} handler 
+   * @param {{ priority?: 'critical' | 'high' | 'normal' }} [options]
    */
-  onEvent(eventName, handler) {
-    this.on(eventName, handler);
+  onEvent(eventName, handler, options = {}) {
+    if (options.priority === 'critical' || options.priority === 'high') {
+      this.prependListener(eventName, handler);
+    } else {
+      this.on(eventName, handler);
+    }
   }
 
   /**
@@ -58,5 +90,6 @@ export class EventBus extends EventEmitter {
     this.off(eventName, handler);
   }
 }
+
 
 

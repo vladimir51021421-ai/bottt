@@ -110,9 +110,19 @@ export class PathfinderAdapter {
   }
 
   /**
+   * Универсальный переход к объекту с координатами { x, y, z }
+   * @param {{ x: number, y: number, z: number }} pos 
+   * @param {number} [range=1] 
+   */
+  async goTo(pos, range = 1) {
+    return this.gotoNear(pos.x, pos.y, pos.z, range);
+  }
+
+  /**
    * Принудительная остановка навигации
    */
   stop() {
+
     if (this.bot && this.bot.pathfinder) {
       this.bot.pathfinder.stop();
     }

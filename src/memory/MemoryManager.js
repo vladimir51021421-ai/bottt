@@ -3,7 +3,7 @@
  * @description Менеджер оперативной и долговременной памяти агента
  */
 
-import { MemoryStorage } from './MemoryStorage.js';
+import { SQLiteMemoryStorage } from './SQLiteMemoryStorage.js';
 
 /**
  * @typedef {import('../core/EventBus.js').EventBus} EventBus
@@ -12,12 +12,12 @@ import { MemoryStorage } from './MemoryStorage.js';
 
 export class MemoryManager {
   /**
-   * @param {MemoryStorage} [storage] 
+   * @param {SQLiteMemoryStorage|import('./MemoryStorage.js').MemoryStorage} [storage] 
    * @param {EventBus} [eventBus] 
    * @param {Logger} [logger] 
    */
   constructor(storage = undefined, eventBus = undefined, logger = undefined) {
-    this.storage = storage || new MemoryStorage('./data', logger);
+    this.storage = storage || new SQLiteMemoryStorage('./data', logger);
     this.eventBus = eventBus;
     this.logger = logger;
 
@@ -61,3 +61,4 @@ export class MemoryManager {
     this.data.stats.harvestedTotal += count;
   }
 }
+

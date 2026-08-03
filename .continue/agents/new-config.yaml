@@ -1,0 +1,8 @@
+name: My Config
+
+models:
+  - name: Kimi K3
+    provider: openai
+    model: moonshotai/kimi-k3-free
+    apiBase: https://api.tokenrouter.com/v1
+    apiKey: sk-sOjV9xsVTKVTlhszvQmHk3E8hDerM2cCi5CMger55TIsNaDT

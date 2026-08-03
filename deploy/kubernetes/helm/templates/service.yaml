@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "digital-farmer.fullname" . }}
+  labels:
+    {{- include "digital-farmer.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - port: {{ .Values.service.ports.dashboard.port }}
+      targetPort: dashboard
+      protocol: TCP
+      name: dashboard
+    - port: {{ .Values.service.ports.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+      name: metrics
+    - port: {{ .Values.service.ports.stats.port }}
+      targetPort: stats
+      protocol: TCP
+      name: stats
+  selector:
+    {{- include "digital-farmer.selectorLabels" . | nindent 4 }}

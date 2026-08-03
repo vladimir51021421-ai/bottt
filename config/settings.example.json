@@ -1,0 +1,66 @@
+{
+  "bot": {
+    "username": "DigitalFarmer",
+    "host": "localhost",
+    "port": 25565,
+    "auth": "offline",
+    "version": false
+  },
+  "logger": {
+    "level": "info",
+    "saveToFile": true
+  },
+  "memory": {
+    "dataPath": "./data",
+    "autoSave": true,
+    "saveInterval": 60000
+  },
+  "farming": {
+    "searchRadius": 32,
+    "maxCropsPerBatch": 20,
+    "autoReplant": true,
+    "autoBoneMeal": false
+  },
+  "humanity": {
+    "enabled": true,
+    "minDelayMs": 50,
+    "maxDelayMs": 300,
+    "randomDelayMin": 100,
+    "randomDelayMax": 500,
+    "lookAroundChance": 0.1
+  },
+  "survival": {
+    "foodThreshold": 14,
+    "sleepAtNight": true,
+    "activeAtNight": false,
+    "autoEat": true,
+    "autoFlee": true
+  },
+  "combat": {
+    "allowPvP": false,
+    "autoFlee": true,
+    "fleeHealthThreshold": 6,
+    "attackRange": 4
+  },
+  "dashboard": {
+    "enabled": true,
+    "port": 3001,
+    "host": "localhost"
+  },
+  "llm": {
+    "provider": "lmstudio",
+    "timeoutMs": 30000,
+    "maxTokens": 500,
+    "temperature": 0.7
+  },
+  "health": {
+    "maxInactivityMs": 120000,
+    "checkIntervalMs": 10000,
+    "idleThresholdMs": 60000
+  },
+  "security": {
+    "denyByDefault": true,
+    "commandCooldownMs": 3000,
+    "maxCommandsPerMinute": 20
+  }
+}

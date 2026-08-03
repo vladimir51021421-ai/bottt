@@ -1,0 +1,59 @@
+version: '3.8'
+
+services:
+  digital-farmer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: digital-farmer-bot
+    restart: unless-stopped
+    
+    # Переменные окружения
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+      - BOT_USERNAME=${BOT_USERNAME:-DigitalFarmer}
+      - BOT_HOST=${BOT_HOST:-localhost}
+      - BOT_PORT=${BOT_PORT:-25565}
+      - BOT_MASTER_USER=${BOT_MASTER_USER:-}
+      - BOT_PASSWORD=${BOT_PASSWORD:-}
+      - LM_STUDIO_URL=${LM_STUDIO_URL:-http://host.docker.internal:1234/v1/chat/completions}
+    
+    # Порты
+    ports:
+      - "3001:3001"  # Dashboard
+    
+    # Volumes для персистентности
+    volumes:
+      - ./config:/app/config
+      - ./data:/app/data
+      - ./logs:/app/logs
+    
+    # Лимиты ресурсов
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
+        reservations:
+          memory: 256M
+    
+    # Health check
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    
+    # Сеть
+    networks:
+      - farmer-network
+    
+    # Extra hosts для доступа к LM Studio на хосте
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+networks:
+  farmer-network:
+    driver: bridge

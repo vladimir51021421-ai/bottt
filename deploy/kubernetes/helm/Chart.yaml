@@ -1,0 +1,19 @@
+apiVersion: v2
+name: digital-farmer
+description: Autonomous Minecraft Bot with AI capabilities
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+
+keywords:
+  - minecraft
+  - bot
+  - automation
+  - ai
+
+maintainers:
+  - name: Digital Farmer Team
+    email: support@digitalfarmer.io
+
+sources:
+  - https://github.com/digitalfarmer/digital-farmer

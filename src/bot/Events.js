@@ -1,9 +1,10 @@
 /**
  * @file Events.js
- * @description Маппинг внутренних событий Mineflayer на EventBus
+ * @description Маппинг внутренних событий Mineflayer на EventBus + авто-авторизация + капчи
  */
 
 import { EVENTS } from '../config/constants.js';
+import { CaptchaSolver } from './CaptchaSolver.js';
 
 /**
  * @typedef {import('mineflayer').Bot} Bot
@@ -21,6 +22,10 @@ export class BotEvents {
     this.bot = bot;
     this.eventBus = eventBus;
     this.logger = logger;
+    this.captchaSolver = new CaptchaSolver(bot, logger);
+    this._authAttempts = 0;
+    this._maxAuthAttempts = 3;
+    this._isAuthed = false;
   }
 
   /**
@@ -28,35 +33,45 @@ export class BotEvents {
    * @param {string} text 
    * @private
    */
-  _handleServerMessage(text) {
+  async _handleServerMessage(text) {
     const password = process.env.BOT_PASSWORD;
 
-    if (password && /(\/login|\/register|авторизуйтесь|зарегистрируйтесь|пароль)/i.test(text)) {
-      this.bot.chat(`/login ${password}`);
-      this.bot.chat(`/register ${password} ${password}`);
-    }
-
-    const codeMatch = text.match(/(?:code|код|введите|type|напишите|капча|captcha)\D*([a-zA-Z0-9]{3,8})/i);
-    if (codeMatch && codeMatch[1]) {
-      const captchaCode = codeMatch[1];
-      this.logger.info(`Auto-detected chat captcha code: ${captchaCode}`);
-      setTimeout(() => this.bot.chat(captchaCode), 1000);
+    // Если уже авторизованы — только решаем капчи
+    if (this._isAuthed) {
+      await this.captchaSolver.trySolve(text);
       return;
     }
 
-    const mathMatch = text.match(/(?:solve|решите|сколько будет)\D*(\d+)\s*([\+\-\*])\s*(\d+)/i);
-    if (mathMatch) {
-      const a = parseInt(mathMatch[1], 10);
-      const op = mathMatch[2];
-      const b = parseInt(mathMatch[3], 10);
-      let ans = 0;
-      if (op === '+') ans = a + b;
-      if (op === '-') ans = a - b;
-      if (op === '*') ans = a * b;
-
-      this.logger.info(`Auto-solved math captcha: ${a} ${op} ${b} = ${ans}`);
-      setTimeout(() => this.bot.chat(String(ans)), 1000);
+    // Авто-логин/регистрация с человеческими задержками
+    if (password && this._authAttempts < this._maxAuthAttempts) {
+      const needsRegister = /(\/register|зарегистрируйтесь|зарегистрируйся|регистрация)/i.test(text);
+      const needsLogin = /(\/login|авторизуйтесь|войдите|введите пароль|логин)/i.test(text);
+      
+      if (needsRegister) {
+        this._authAttempts++;
+        this.logger.info('[Auth] Server asks for registration');
+        setTimeout(() => {
+          this.bot.chat(`/register ${password} ${password}`);
+          this._isAuthed = true;
+          this.logger.info('[Auth] Registration command sent');
+        }, 800 + Math.random() * 1200);
+        return;
+      }
+      
+      if (needsLogin) {
+        this._authAttempts++;
+        this.logger.info('[Auth] Server asks for login');
+        setTimeout(() => {
+          this.bot.chat(`/login ${password}`);
+          this._isAuthed = true;
+          this.logger.info('[Auth] Login command sent');
+        }, 800 + Math.random() * 1200);
+        return;
+      }
     }
+
+    // Решение капч через умный CaptchaSolver (regex + LLM)
+    await this.captchaSolver.trySolve(text);
   }
 
   /**
@@ -72,12 +87,16 @@ export class BotEvents {
       this.logger.info('Bot spawned');
       this.eventBus.emitEvent(EVENTS.BOT_SPAWN, { position: this.bot.entity.position });
 
+      // Проактивная авторизация при спавне
       const password = process.env.BOT_PASSWORD;
-      if (password) {
+      if (password && !this._isAuthed) {
         setTimeout(() => {
-          this.bot.chat(`/login ${password}`);
-          this.bot.chat(`/register ${password} ${password}`);
-        }, 1500);
+          if (!this._isAuthed) {
+            this.logger.info('[Auth] Proactive login attempt');
+            this.bot.chat(`/login ${password}`);
+            this._isAuthed = true;
+          }
+        }, 2000);
       }
     });
 
@@ -87,6 +106,8 @@ export class BotEvents {
 
     this.bot.on('kicked', (reason) => {
       this.logger.warn('Bot kicked from server', { reason: String(reason) });
+      this._isAuthed = false;
+      this._authAttempts = 0;
       this.eventBus.emitEvent(EVENTS.BOT_KICKED, { reason: String(reason) });
     });
 
@@ -102,8 +123,9 @@ export class BotEvents {
 
     this.bot.on('end', (reason) => {
       this.logger.warn('Bot connection ended', { reason });
+      this._isAuthed = false;
+      this._authAttempts = 0;
       this.eventBus.emitEvent(EVENTS.BOT_DISCONNECT, { reason });
     });
   }
 }
-
