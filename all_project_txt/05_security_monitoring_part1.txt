@@ -1,0 +1,2141 @@
+================================================================================
+DIGITAL FARMER PROJECT - GROUP
+Generated: 2026-08-03T16:57:33.834351
+Files in this group: 8
+================================================================================
+
+📁 FILE TREE:
+----------------------------------------
+  src/monitoring/DiscordWebhook.js
+  src/monitoring/PrometheusExporter.js
+  src/monitoring/StatisticsAPI.js
+  src/monitoring/TelegramBot.js
+  src/notifications/NotificationService.js
+  src/security/AntiDetectionV2.js
+  src/security/GriefProtection.js
+  src/security/TrapDetector.js
+
+================================================================================
+📄 FILE CONTENTS:
+================================================================================
+
+
+============================================================
+===== FILE: src/monitoring/DiscordWebhook.js =====
+============================================================
+
+/**
+ * @file DiscordWebhook.js
+ * @description Логи и алерты в Discord через Webhook
+ */
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+/**
+ * Уровни важности
+ */
+const SEVERITY = Object.freeze({
+  INFO: { color: 0x3498db, emoji: 'ℹ️' },
+  SUCCESS: { color: 0x2ecc71, emoji: '✅' },
+  WARNING: { color: 0xf39c12, emoji: '⚠️' },
+  ERROR: { color: 0xe74c3c, emoji: '❌' },
+  CRITICAL: { color: 0x9b59b6, emoji: '🚨' }
+});
+
+export class DiscordWebhook {
+  /**
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {string} [options.webhookUrl]
+   * @param {boolean} [options.enabled]
+   * @param {string[]} [options.logEvents]
+   */
+  constructor(logger = undefined, eventBus = undefined, options = {}) {
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.webhookUrl = options.webhookUrl || process.env.DISCORD_WEBHOOK_URL || '';
+    this.enabled = options.enabled ?? true;
+    this.logEvents = options.logEvents || [
+      'bot.death',
+      'bot.kicked',
+      'endraid:completed',
+      'trap:detected',
+      'protection:block_destroyed'
+    ];
+
+    this._queue = [];
+    this._isProcessing = false;
+    this._rateLimitMs = 1000; // 1 сообщение в секунду
+  }
+
+  /**
+   * Запуск
+   */
+  start() {
+    if (!this.enabled || !this.webhookUrl) {
+      this.logger?.warn('[Discord] Webhook not configured');
+      return;
+    }
+
+    this.logger?.info('[Discord] Webhook started');
+    this._bindEvents();
+  }
+
+  /**
+   * Привязка к событиям
+   * @private
+   */
+  _bindEvents() {
+    if (!this.eventBus) return;
+
+    for (const event of this.logEvents) {
+      this.eventBus.onEvent(event, (data) => {
+        const severity = this._getSeverityForEvent(event);
+        this.send(severity, event, JSON.stringify(data, null, 2).slice(0, 500));
+      });
+    }
+  }
+
+  /**
+   * Определение важности события
+   * @param {string} event
+   * @returns {string}
+   * @private
+   */
+  _getSeverityForEvent(event) {
+    if (event.includes('death') || event.includes('kicked')) return 'ERROR';
+    if (event.includes('completed') || event.includes('found')) return 'SUCCESS';
+    if (event.includes('trap') || event.includes('grief')) return 'WARNING';
+    return 'INFO';
+  }
+
+  /**
+   * Отправка сообщения
+   * @param {string} severity
+   * @param {string} title
+   * @param {string} description
+   */
+  async send(severity, title, description) {
+    if (!this.enabled || !this.webhookUrl) return;
+
+    const sev = SEVERITY[severity] || SEVERITY.INFO;
+    
+    const embed = {
+      title: `${sev.emoji} ${title}`,
+      description: description.slice(0, 2000),
+      color: sev.color,
+      timestamp: new Date().toISOString(),
+      footer: { text: 'Digital Farmer Bot' }
+    };
+
+    this._queue.push(embed);
+    this._processQueue();
+  }
+
+  /**
+   * Обработка очереди
+   * @private
+   */
+  async _processQueue() {
+    if (this._isProcessing || this._queue.length === 0) return;
+    this._isProcessing = true;
+
+    while (this._queue.length > 0) {
+      const embed = this._queue.shift();
+      
+      try {
+        await fetch(this.webhookUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ embeds: [embed] })
+        });
+      } catch (err) {
+        this.logger?.debug('[Discord] Send failed', { error: err.message });
+      }
+
+      // Rate limiting
+      await new Promise(r => setTimeout(r, this._rateLimitMs));
+    }
+
+    this._isProcessing = false;
+  }
+
+  /**
+   * Отправка статуса
+   * @param {Object} status
+   */
+  async sendStatus(status) {
+    const fields = [];
+    
+    if (status.health !== undefined) {
+      fields.push({ name: '❤️ Health', value: `${status.health}/20`, inline: true });
+    }
+    if (status.food !== undefined) {
+      fields.push({ name: '🍖 Food', value: `${status.food}/20`, inline: true });
+    }
+    if (status.position) {
+      fields.push({ 
+        name: '📍 Position', 
+        value: `X:${status.position.x} Y:${status.position.y} Z:${status.position.z}`, 
+        inline: true 
+      });
+    }
+
+    const embed = {
+      title: '🤖 Bot Status',
+      color: SEVERITY.INFO.color,
+      fields,
+      timestamp: new Date().toISOString()
+    };
+
+    this._queue.push(embed);
+    this._processQueue();
+  }
+}
+
+
+============================================================
+===== FILE: src/monitoring/PrometheusExporter.js =====
+============================================================
+
+/**
+ * @file PrometheusExporter.js
+ * @description Prometheus metrics exporter для Grafana
+ */
+
+import http from 'http';
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+/**
+ * @typedef {Object} Metric
+ * @property {string} name
+ * @property {string} help
+ * @property {'counter' | 'gauge' | 'histogram'} type
+ * @property {Map<string, number>} values — label -> value
+ */
+
+export class PrometheusExporter {
+  /**
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {number} [options.port]
+   */
+  constructor(logger = undefined, eventBus = undefined, options = {}) {
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.port = options.port || 9090;
+
+    /** @type {Map<string, Metric>} */
+    this._metrics = new Map();
+    
+    this._server = null;
+    this._isRunning = false;
+
+    this._registerDefaultMetrics();
+    this._bindEvents();
+  }
+
+  /**
+   * Регистрация метрик по умолчанию
+   * @private
+   */
+  _registerDefaultMetrics() {
+    // Счётчики
+    this.registerCounter('bot_actions_total', 'Total bot actions');
+    this.registerCounter('bot_errors_total', 'Total bot errors');
+    this.registerCounter('bot_deaths_total', 'Total bot deaths');
+    this.registerCounter('items_collected_total', 'Total items collected');
+    this.registerCounter('blocks_mined_total', 'Total blocks mined');
+    this.registerCounter('mobs_killed_total', 'Total mobs killed');
+    
+    // Gauges
+    this.registerGauge('bot_health', 'Current bot health');
+    this.registerGauge('bot_food', 'Current bot food level');
+    this.registerGauge('bot_experience_level', 'Current experience level');
+    this.registerGauge('inventory_slots_used', 'Used inventory slots');
+    this.registerGauge('nearby_entities', 'Number of nearby entities');
+    this.registerGauge('memory_usage_bytes', 'Memory usage in bytes');
+    this.registerGauge('uptime_seconds', 'Bot uptime in seconds');
+  }
+
+  /**
+   * Привязка к событиям
+   * @private
+   */
+  _bindEvents() {
+    if (!this.eventBus) return;
+
+    // Счётчики событий
+    this.eventBus.onEvent('combat:mob_killed', () => {
+      this.increment('mobs_killed_total');
+    });
+
+    this.eventBus.onEvent('bot.death', () => {
+      this.increment('bot_deaths_total');
+    });
+
+    this.eventBus.onEvent('inventory:item_collected', (data) => {
+      this.increment('items_collected_total', { item: data.item || 'unknown' });
+    });
+
+    this.eventBus.onEvent('mining:block_mined', (data) => {
+      this.increment('blocks_mined_total', { block: data.block || 'unknown' });
+    });
+  }
+
+  /**
+   * Регистрация counter метрики
+   * @param {string} name
+   * @param {string} help
+   */
+  registerCounter(name, help) {
+    this._metrics.set(name, {
+      name,
+      help,
+      type: 'counter',
+      values: new Map()
+    });
+  }
+
+  /**
+   * Регистрация gauge метрики
+   * @param {string} name
+   * @param {string} help
+   */
+  registerGauge(name, help) {
+    this._metrics.set(name, {
+      name,
+      help,
+      type: 'gauge',
+      values: new Map()
+    });
+  }
+
+  /**
+   * Инкремент counter
+   * @param {string} name
+   * @param {Object} [labels]
+   */
+  increment(name, labels = {}) {
+    const metric = this._metrics.get(name);
+    if (!metric || metric.type !== 'counter') return;
+
+    const key = this._labelsToKey(labels);
+    const current = metric.values.get(key) || 0;
+    metric.values.set(key, current + 1);
+  }
+
+  /**
+   * Установка gauge значения
+   * @param {string} name
+   * @param {number} value
+   * @param {Object} [labels]
+   */
+  setGauge(name, value, labels = {}) {
+    const metric = this._metrics.get(name);
+    if (!metric || metric.type !== 'gauge') return;
+
+    const key = this._labelsToKey(labels);
+    metric.values.set(key, value);
+  }
+
+  /**
+   * Обновление метрик бота
+   * @param {Object} botState
+   */
+  updateBotMetrics(botState) {
+    if (botState.health !== undefined) {
+      this.setGauge('bot_health', botState.health);
+    }
+    if (botState.food !== undefined) {
+      this.setGauge('bot_food', botState.food);
+    }
+    if (botState.experienceLevel !== undefined) {
+      this.setGauge('bot_experience_level', botState.experienceLevel);
+    }
+    if (botState.inventoryUsed !== undefined) {
+      this.setGauge('inventory_slots_used', botState.inventoryUsed);
+    }
+    if (botState.nearbyEntities !== undefined) {
+      this.setGauge('nearby_entities', botState.nearbyEntities);
+    }
+    
+    // Системные метрики
+    const memUsage = process.memoryUsage();
+    this.setGauge('memory_usage_bytes', memUsage.heapUsed);
+    this.setGauge('uptime_seconds', process.uptime());
+  }
+
+  /**
+   * Генерация Prometheus формата
+   * @returns {string}
+   */
+  generateMetrics() {
+    let output = '';
+
+    for (const metric of this._metrics.values()) {
+      output += `# HELP ${metric.name} ${metric.help}\n`;
+      output += `# TYPE ${metric.name} ${metric.type}\n`;
+      
+      for (const [labels, value] of metric.values) {
+        if (labels) {
+          output += `${metric.name}{${labels}} ${value}\n`;
+        } else {
+          output += `${metric.name} ${value}\n`;
+        }
+      }
+      
+      output += '\n';
+    }
+
+    return output;
+  }
+
+  /**
+   * Запуск HTTP сервера
+   * @returns {Promise<boolean>}
+   */
+  start() {
+    return new Promise((resolve, reject) => {
+      if (this._isRunning) {
+        resolve(true);
+        return;
+      }
+
+      this._server = http.createServer((req, res) => {
+        if (req.url === '/metrics') {
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end(this.generateMetrics());
+        } else if (req.url === '/health') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'ok' }));
+        } else {
+          res.writeHead(404);
+          res.end();
+        }
+      });
+
+      this._server.on('error', (err) => {
+        this.logger?.error('[Prometheus] Server error', { error: err.message });
+        reject(err);
+      });
+
+      this._server.listen(this.port, () => {
+        this._isRunning = true;
+        this.logger?.info(`[Prometheus] Metrics at http://localhost:${this.port}/metrics`);
+        resolve(true);
+      });
+    });
+  }
+
+  /**
+   * Остановка сервера
+   * @returns {Promise<void>}
+   */
+  stop() {
+    return new Promise((resolve) => {
+      if (!this._isRunning || !this._server) {
+        resolve();
+        return;
+      }
+
+      this._server.close(() => {
+        this._isRunning = false;
+        this.logger?.info('[Prometheus] Stopped');
+        resolve();
+      });
+    });
+  }
+
+  /**
+   * @param {Object} labels
+   * @returns {string}
+   * @private
+   */
+  _labelsToKey(labels) {
+    const entries = Object.entries(labels);
+    if (entries.length === 0) return '';
+    return entries.map(([k, v]) => `${k}="${v}"`).join(',');
+  }
+}
+
+
+============================================================
+===== FILE: src/monitoring/StatisticsAPI.js =====
+============================================================
+
+/**
+ * @file StatisticsAPI.js
+ * @description REST API для внешней статистики
+ */
+
+import express from 'express';
+import http from 'http';
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../memory/SQLiteMemoryStorage.js').SQLiteMemoryStorage} SQLiteMemoryStorage
+ */
+
+export class StatisticsAPI {
+  /**
+   * @param {SQLiteMemoryStorage} storage
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {number} [options.port]
+   */
+  constructor(storage, logger = undefined, eventBus = undefined, options = {}) {
+    this.storage = storage;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.port = options.port || 3003;
+
+    this.app = express();
+    this.server = http.createServer(this.app);
+    this._isRunning = false;
+
+    // Счётчики
+    this._counters = {
+      blocksMined: 0,
+      itemsCollected: 0,
+      mobsKilled: 0,
+      distanceTraveled: 0,
+      deaths: 0,
+      tradesCompleted: 0
+    };
+
+    this._startTime = Date.now();
+
+    this._setupRoutes();
+    this._bindEvents();
+  }
+
+  /** @private */
+  _setupRoutes() {
+    this.app.use(express.json());
+
+    // CORS
+    this.app.use((req, res, next) => {
+      res.header('Access-Control-Allow-Origin', '*');
+      res.header('Access-Control-Allow-Headers', 'Content-Type');
+      next();
+    });
+
+    // Общая статистика
+    this.app.get('/api/stats', (req, res) => {
+      res.json(this._getFullStats());
+    });
+
+    // Счётчики
+    this.app.get('/api/stats/counters', (req, res) => {
+      res.json(this._counters);
+    });
+
+    // История событий
+    this.app.get('/api/stats/events', (req, res) => {
+      const limit = Math.min(parseInt(req.query.limit) || 100, 500);
+      const type = req.query.type;
+      
+      try {
+        const events = type 
+          ? this.storage.getEvents(type, limit)
+          : [];
+        res.json(events);
+      } catch {
+        res.json([]);
+      }
+    });
+
+    // Локации
+    this.app.get('/api/stats/locations', (req, res) => {
+      try {
+        const locations = this.storage.getLocations(100);
+        res.json(locations);
+      } catch {
+        res.json([]);
+      }
+    });
+
+    // Uptime
+    this.app.get('/api/stats/uptime', (req, res) => {
+      const uptimeMs = Date.now() - this._startTime;
+      res.json({
+        startTime: this._startTime,
+        uptimeMs,
+        uptimeFormatted: this._formatUptime(uptimeMs)
+      });
+    });
+
+    // Health check
+    this.app.get('/health', (req, res) => {
+      res.json({ status: 'ok', timestamp: Date.now() });
+    });
+  }
+
+  /** @private */
+  _bindEvents() {
+    if (!this.eventBus) return;
+
+    this.eventBus.onEvent('mining:block_mined', () => {
+      this._counters.blocksMined++;
+    });
+
+    this.eventBus.onEvent('inventory:item_collected', () => {
+      this._counters.itemsCollected++;
+    });
+
+    this.eventBus.onEvent('combat:mob_killed', () => {
+      this._counters.mobsKilled++;
+    });
+
+    this.eventBus.onEvent('bot.death', () => {
+      this._counters.deaths++;
+    });
+
+    this.eventBus.onEvent('trading:deal', () => {
+      this._counters.tradesCompleted++;
+    });
+
+    this.eventBus.onEvent('navigation:distance', (data) => {
+      this._counters.distanceTraveled += data.distance || 0;
+    });
+  }
+
+  /**
+   * Полная статистика
+   * @returns {Object}
+   * @private
+   */
+  _getFullStats() {
+    return {
+      counters: this._counters,
+      uptime: {
+        startTime: this._startTime,
+        uptimeMs: Date.now() - this._startTime,
+        uptimeFormatted: this._formatUptime(Date.now() - this._startTime)
+      },
+      memory: process.memoryUsage(),
+      timestamp: Date.now()
+    };
+  }
+
+  /**
+   * Форматирование uptime
+   * @param {number} ms
+   * @returns {string}
+   * @private
+   */
+  _formatUptime(ms) {
+    const seconds = Math.floor(ms / 1000);
+    const minutes = Math.floor(seconds / 60);
+    const hours = Math.floor(minutes / 60);
+    const days = Math.floor(hours / 24);
+
+    if (days > 0) return `${days}d ${hours % 24}h ${minutes % 60}m`;
+    if (hours > 0) return `${hours}h ${minutes % 60}m ${seconds % 60}s`;
+    if (minutes > 0) return `${minutes}m ${seconds % 60}s`;
+    return `${seconds}s`;
+  }
+
+  /**
+   * Инкремент счётчика
+   * @param {string} counter
+   * @param {number} [amount=1]
+   */
+  increment(counter, amount = 1) {
+    if (this._counters[counter] !== undefined) {
+      this._counters[counter] += amount;
+    }
+  }
+
+  /**
+   * Запуск сервера
+   * @returns {Promise<boolean>}
+   */
+  start() {
+    return new Promise((resolve, reject) => {
+      if (this._isRunning) {
+        resolve(true);
+        return;
+      }
+
+      this.server.on('error', reject);
+
+      this.server.listen(this.port, () => {
+        this._isRunning = true;
+        this.logger?.info(`[StatsAPI] Running at http://localhost:${this.port}/api/stats`);
+        resolve(true);
+      });
+    });
+  }
+
+  /**
+   * Остановка
+   * @returns {Promise<void>}
+   */
+  stop() {
+    return new Promise((resolve) => {
+      if (!this._isRunning) {
+        resolve();
+        return;
+      }
+
+      this.server.close(() => {
+        this._isRunning = false;
+        resolve();
+      });
+    });
+  }
+}
+
+
+============================================================
+===== FILE: src/monitoring/TelegramBot.js =====
+============================================================
+
+/**
+ * @file TelegramBot.js
+ * @description Уведомления и управление через Telegram
+ */
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+export class TelegramBot {
+  /**
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {string} [options.botToken]
+   * @param {string} [options.chatId]
+   * @param {boolean} [options.enabled]
+   */
+  constructor(logger = undefined, eventBus = undefined, options = {}) {
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.botToken = options.botToken || process.env.TELEGRAM_BOT_TOKEN || '';
+    this.chatId = options.chatId || process.env.TELEGRAM_CHAT_ID || '';
+    this.enabled = options.enabled ?? true;
+
+    this._isRunning = false;
+    this._pollInterval = null;
+    this._lastUpdateId = 0;
+    this._apiBase = `https://api.telegram.org/bot${this.botToken}`;
+  }
+
+  /**
+   * Запуск бота
+   */
+  start() {
+    if (!this.enabled || !this.botToken || !this.chatId) {
+      this.logger?.warn('[Telegram] Not configured');
+      return;
+    }
+
+    this._isRunning = true;
+    this.logger?.info('[Telegram] Bot started');
+
+    // Подписка на события
+    this._bindEvents();
+
+    // Polling для команд
+    this._pollInterval = setInterval(() => this._pollUpdates(), 3000);
+    if (typeof this._pollInterval.unref === 'function') this._pollInterval.unref();
+  }
+
+  /**
+   * Остановка
+   */
+  stop() {
+    this._isRunning = false;
+    if (this._pollInterval) {
+      clearInterval(this._pollInterval);
+      this._pollInterval = null;
+    }
+    this.logger?.info('[Telegram] Stopped');
+  }
+
+  /**
+   * Привязка к событиям
+   * @private
+   */
+  _bindEvents() {
+    if (!this.eventBus) return;
+
+    // Важные события для уведомлений
+    const notifyEvents = [
+      { event: 'bot.death', message: '💀 Бот умер!' },
+      { event: 'bot.kicked', message: '⚠️ Бот был кикнут' },
+      { event: 'endraid:completed', message: '🎉 Эндер-дракон убит!' },
+      { event: 'mansionraid:totem_found', message: '🛡️ Найден тотем!' },
+      { event: 'trap:detected', message: '⚠️ Обнаружена ловушка!' },
+      { event: 'protection:block_destroyed', message: '🚨 Гриферство обнаружено!' }
+    ];
+
+    for (const { event, message } of notifyEvents) {
+      this.eventBus.onEvent(event, (data) => {
+        this.sendMessage(`${message}\n${JSON.stringify(data).slice(0, 100)}`);
+      });
+    }
+  }
+
+  /**
+   * Отправка сообщения
+   * @param {string} text
+   * @returns {Promise<boolean>}
+   */
+  async sendMessage(text) {
+    if (!this._isRunning || !this.botToken || !this.chatId) return false;
+
+    try {
+      const response = await fetch(`${this._apiBase}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: this.chatId,
+          text: text.slice(0, 4096), // Telegram limit
+          parse_mode: 'HTML'
+        })
+      });
+
+      return response.ok;
+    } catch (err) {
+      this.logger?.debug('[Telegram] Send failed', { error: err.message });
+      return false;
+    }
+  }
+
+  /**
+   * Polling обновлений
+   * @private
+   */
+  async _pollUpdates() {
+    if (!this._isRunning) return;
+
+    try {
+      const response = await fetch(
+        `${this._apiBase}/getUpdates?offset=${this._lastUpdateId + 1}&limit=10`
+      );
+      
+      if (!response.ok) return;
+
+      const data = await response.json();
+      
+      for (const update of data.result || []) {
+        this._lastUpdateId = update.update_id;
+        
+        if (update.message?.text) {
+          this._handleCommand(update.message.text, update.message.from?.username);
+        }
+      }
+    } catch (err) {
+      this.logger?.debug('[Telegram] Poll error', { error: err.message });
+    }
+  }
+
+  /**
+   * Обработка команды
+   * @param {string} text
+   * @param {string} [username]
+   * @private
+   */
+  _handleCommand(text, username = 'unknown') {
+    const command = text.toLowerCase().trim();
+    
+    this.logger?.info(`[Telegram] Command from @${username}: ${command}`);
+
+    // Маппинг команд
+    const commands = {
+      '/status': () => this.eventBus?.emitEvent('telegram:status_request', {}),
+      '/stop': () => this.eventBus?.emitEvent('reflex:interrupt', { reason: 'telegram_stop' }),
+      '/home': () => this.eventBus?.emitEvent('home:go_request', {}),
+      '/farm': () => this.eventBus?.emitEvent('agent:goal_selected', { goal: 'farm' }),
+      '/mine': () => this.eventBus?.emitEvent('agent:goal_selected', { goal: 'mine' }),
+      '/sleep': () => this.eventBus?.emitEvent('sleep:request', {}),
+      '/help': () => this.sendMessage(this._getHelpText())
+    };
+
+    const handler = commands[command];
+    if (handler) {
+      handler();
+      this.sendMessage(`✅ Выполняю: ${command}`);
+    }
+  }
+
+  /**
+   * Текст помощи
+   * @returns {string}
+   * @private
+   */
+  _getHelpText() {
+    return `🤖 <b>Digital Farmer Bot</b>
+
+<b>Команды:</b>
+/status — Статус бота
+/stop — Остановить текущее действие
+/home — Идти домой
+/farm — Начать фермерство
+/mine — Начать добычу
+/sleep — Лечь спать
+/help — Эта справка`;
+  }
+}
+
+
+============================================================
+===== FILE: src/notifications/NotificationService.js =====
+============================================================
+
+import { EventEmitter } from 'events';
+
+/**
+ * @file NotificationService.js
+ * @description Сервис уведомлений для Telegram, Discord и других каналов
+ * Отправляет уведомления при критических событиях: смерть, атака, ошибки, дисконнект, капча
+ */
+
+export class NotificationService extends EventEmitter {
+  /**
+   * @param {Object} options
+   * @param {string} [options.discordWebhookUrl] - Discord webhook URL
+   * @param {string} [options.telegramBotToken] - Telegram bot token
+   * @param {string} [options.telegramChatId] - Telegram chat ID
+   * @param {Object} [logger] - Logger instance
+   */
+  constructor(options = {}, logger) {
+    super();
+    this.discordWebhookUrl = options.discordWebhookUrl;
+    this.telegramBotToken = options.telegramBotToken;
+    this.telegramChatId = options.telegramChatId;
+    this.logger = logger;
+    this.enabled = true;
+    this.notificationQueue = [];
+    this.maxQueueSize = 100;
+    this.rateLimitDelay = 1000; // 1 second between notifications
+    this.lastNotificationTime = 0;
+  }
+
+  /**
+   * Отправка уведомления о смерти бота
+   * @param {Object} data
+   * @param {string} data.username - Имя бота
+   * @param {string} [data.cause] - Причина смерти
+   * @param {Object} [data.position] - Позиция смерти
+   */
+  async onDeath(data) {
+    const message = `💀 **BOT DEATH**\n` +
+      `**Bot:** ${data.username}\n` +
+      `**Cause:** ${data.cause || 'Unknown'}\n` +
+      `**Position:** ${data.position ? `X:${data.position.x} Y:${data.position.y} Z:${data.position.z}` : 'Unknown'}`;
+    
+    await this.send(message, 'death');
+  }
+
+  /**
+   * Отправка уведомления об атаке игроком или мобом
+   * @param {Object} data
+   * @param {string} data.attacker - Атакующий
+   * @param {string} data.type - Тип атаки (player/mob)
+   * @param {number} [data.damage] - Полученный урон
+   */
+  async onAttack(data) {
+    const emoji = data.type === 'player' ? '⚔️' : '👾';
+    const message = `${emoji} **UNDER ATTACK**\n` +
+      `**Attacker:** ${data.attacker}\n` +
+      `**Type:** ${data.type}\n` +
+      `**Damage:** ${data.damage || 'N/A'}`;
+    
+    await this.send(message, 'attack');
+  }
+
+  /**
+   * Отправка уведомления о фатальной ошибке
+   * @param {Object} data
+   * @param {string} data.error - Сообщение об ошибке
+   * @param {string} [data.module] - Модуль где произошла ошибка
+   */
+  async onError(data) {
+    const message = `🚨 **FATAL ERROR**\n` +
+      `**Module:** ${data.module || 'Unknown'}\n` +
+      `**Error:** ${data.error}`;
+    
+    await this.send(message, 'error', true);
+  }
+
+  /**
+   * Отправка уведомления о дисконнекте
+   * @param {Object} data
+   * @param {string} data.reason - Причина дисконнекта
+   */
+  async onDisconnect(data) {
+    const message = `🔌 **DISCONNECTED**\n` +
+      `**Reason:** ${data.reason || 'Unknown'}`;
+    
+    await this.send(message, 'disconnect', true);
+  }
+
+  /**
+   * Отправка уведомления об успешном решении капчи
+   * @param {Object} data
+   * @param {string} data.captchaType - Тип капчи
+   * @param {number} [data.solveTime] - Время решения в мс
+   */
+  async onCaptchaSolved(data) {
+    const message = `✅ **CAPTCHA SOLVED**\n` +
+      `**Type:** ${data.captchaType || 'Image'}\n` +
+      `**Time:** ${data.solveTime ? data.solveTime + 'ms' : 'N/A'}`;
+    
+    await this.send(message, 'captcha');
+  }
+
+  /**
+   * Отправка уведомления о начале рейда
+   * @param {Object} data
+   * @param {string} data.raidType - Тип рейда
+   * @param {string} data.location - Локация
+   */
+  async onRaidStart(data) {
+    const message = `🎯 **RAID STARTED**\n` +
+      `**Type:** ${data.raidType}\n` +
+      `**Location:** ${data.location}`;
+    
+    await this.send(message, 'raid');
+  }
+
+  /**
+   * Отправка уведомления о заполнении инвентаря
+   * @param {Object} data
+   * @param {number} data.fillPercent - Процент заполнения
+   * @param {Array} [data.valuableItems] - Ценные предметы
+   */
+  async onInventoryFull(data) {
+    const message = `📦 **INVENTORY FULL**\n` +
+      `**Fill:** ${data.fillPercent}%\n` +
+      `**Valuables:** ${data.valuableItems?.join(', ') || 'None'}`;
+    
+    await this.send(message, 'inventory');
+  }
+
+  /**
+   * Основная метода отправки уведомления
+   * @param {string} message - Текст сообщения
+   * @param {string} type - Тип уведомления
+   * @param {boolean} [highPriority=false] - Высокий приоритет (без rate limit)
+   */
+  async send(message, type, highPriority = false) {
+    if (!this.enabled) {
+      this.logger?.warn('[NotificationService] Service disabled, skipping:', message);
+      return;
+    }
+
+    // Rate limiting для не-priority уведомлений
+    if (!highPriority) {
+      const now = Date.now();
+      const timeSinceLast = now - this.lastNotificationTime;
+      if (timeSinceLast < this.rateLimitDelay) {
+        this.logger?.debug('[NotificationService] Rate limited, queuing...');
+        if (this.notificationQueue.length < this.maxQueueSize) {
+          this.notificationQueue.push({ message, type, timestamp: now });
+        }
+        return;
+      }
+      this.lastNotificationTime = now;
+    }
+
+    this.emit('sending', { message, type });
+
+    const promises = [];
+
+    // Discord
+    if (this.discordWebhookUrl) {
+      promises.push(this._sendDiscord(message, type));
+    }
+
+    // Telegram
+    if (this.telegramBotToken && this.telegramChatId) {
+      promises.push(this._sendTelegram(message, type));
+    }
+
+    try {
+      await Promise.all(promises);
+      this.logger?.info(`[NotificationService] Sent ${type} notification`);
+      this.emit('sent', { message, type });
+    } catch (err) {
+      this.logger?.error('[NotificationService] Failed to send notification', { error: err.message });
+      this.emit('error', { error: err, type });
+    }
+  }
+
+  /**
+   * Отправка в Discord через webhook
+   * @param {string} message
+   * @param {string} type
+   * @private
+   */
+  async _sendDiscord(message, type) {
+    const colors = {
+      death: 0xe74c3c,
+      attack: 0xe67e22,
+      error: 0xc0392b,
+      disconnect: 0x95a5a6,
+      captcha: 0x2ecc71,
+      raid: 0x9b59b6,
+      inventory: 0xf39c12
+    };
+
+    const payload = {
+      embeds: [{
+        title: `🤖 Digital Farmer Alert`,
+        description: message,
+        color: colors[type] || 0x3498db,
+        timestamp: new Date().toISOString(),
+        footer: { text: 'Digital Farmer Bot v2.0' }
+      }]
+    };
+
+    const response = await fetch(this.discordWebhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+
+    if (!response.ok) {
+      throw new Error(`Discord API returned ${response.status}`);
+    }
+  }
+
+  /**
+   * Отправка в Telegram через Bot API
+   * @param {string} message
+   * @param {string} type
+   * @private
+   */
+  async _sendTelegram(message, type) {
+    const url = `https://api.telegram.org/bot${this.telegramBotToken}/sendMessage`;
+    
+    const parseMode = 'Markdown';
+    
+    const payload = {
+      chat_id: this.telegramChatId,
+      text: message,
+      parse_mode: parseMode
+    };
+
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+
+    if (!response.ok) {
+      throw new Error(`Telegram API returned ${response.status}`);
+    }
+  }
+
+  /**
+   * Обработка очереди уведомлений
+   */
+  async processQueue() {
+    while (this.notificationQueue.length > 0) {
+      const now = Date.now();
+      const timeSinceLast = now - this.lastNotificationTime;
+      
+      if (timeSinceLast >= this.rateLimitDelay) {
+        const item = this.notificationQueue.shift();
+        await this.send(item.message, item.type, false);
+      } else {
+        break;
+      }
+    }
+  }
+
+  /**
+   * Запуск периодической обработки очереди
+   * @returns {NodeJS.Timeout}
+   */
+  startQueueProcessor() {
+    return setInterval(() => this.processQueue(), this.rateLimitDelay);
+  }
+
+  /**
+   * Включить сервис
+   */
+  enable() {
+    this.enabled = true;
+    this.logger?.info('[NotificationService] Enabled');
+  }
+
+  /**
+   * Выключить сервис
+   */
+  disable() {
+    this.enabled = false;
+    this.logger?.info('[NotificationService] Disabled');
+  }
+
+  /**
+   * Получить статистику
+   * @returns {Object}
+   */
+  getStats() {
+    return {
+      enabled: this.enabled,
+      queueLength: this.notificationQueue.length,
+      discordConfigured: !!this.discordWebhookUrl,
+      telegramConfigured: !!(this.telegramBotToken && this.telegramChatId)
+    };
+  }
+}
+
+export default NotificationService;
+
+
+
+============================================================
+===== FILE: src/security/AntiDetectionV2.js =====
+============================================================
+
+/**
+ * @file AntiDetectionV2.js
+ * @description Продвинутая имитация человеческого поведения
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+/**
+ * Паттерны человеческого поведения
+ */
+const BEHAVIOR_PATTERNS = Object.freeze({
+  // Микро-движения мыши
+  MICRO_MOVEMENTS: {
+    minInterval: 500,
+    maxInterval: 3000,
+    maxAngle: 0.1
+  },
+  // Случайные паузы
+  RANDOM_PAUSES: {
+    minDuration: 200,
+    maxDuration: 2000,
+    probability: 0.05
+  },
+  // Осмотр по сторонам
+  LOOK_AROUND: {
+    interval: 10000,
+    duration: 2000,
+    probability: 0.3
+  },
+  // Прыжки
+  RANDOM_JUMPS: {
+    interval: 30000,
+    probability: 0.1
+  },
+  // Переключение предметов
+  ITEM_SWITCH: {
+    interval: 15000,
+    probability: 0.15
+  }
+});
+
+export class AntiDetectionV2 {
+  /**
+   * @param {Bot} bot
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   */
+  constructor(bot, logger = undefined, eventBus = undefined, options = {}) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.enabled = options.enabled ?? true;
+
+    this._isRunning = false;
+    this._intervals = [];
+    this._lastAction = Date.now();
+    this._actionCount = 0;
+    this._sessionStart = Date.now();
+  }
+
+  /**
+   * Запуск антидетекта
+   */
+  start() {
+    if (this._isRunning || !this.enabled) return;
+    this._isRunning = true;
+    this._sessionStart = Date.now();
+
+    this.logger?.info('[AntiDetection] Started');
+
+    // Микро-движения
+    this._startMicroMovements();
+    
+    // Случайные паузы
+    this._startRandomPauses();
+    
+    // Осмотр по сторонам
+    this._startLookAround();
+    
+    // Случайные прыжки
+    this._startRandomJumps();
+    
+    // Переключение предметов
+    this._startItemSwitch();
+  }
+
+  /**
+   * Остановка
+   */
+  stop() {
+    this._isRunning = false;
+    
+    for (const interval of this._intervals) {
+      clearInterval(interval);
+    }
+    this._intervals = [];
+    
+    this.logger?.info('[AntiDetection] Stopped');
+  }
+
+  /**
+   * Микро-движения мыши
+   * @private
+   */
+  _startMicroMovements() {
+    const config = BEHAVIOR_PATTERNS.MICRO_MOVEMENTS;
+    
+    const interval = setInterval(() => {
+      if (!this._isRunning || !this.bot?.entity) return;
+      
+      // Случайное микро-движение
+      const currentYaw = this.bot.entity.yaw;
+      const currentPitch = this.bot.entity.pitch;
+      
+      const deltaYaw = (Math.random() - 0.5) * config.maxAngle;
+      const deltaPitch = (Math.random() - 0.5) * config.maxAngle * 0.5;
+      
+      this.bot.look(currentYaw + deltaYaw, currentPitch + deltaPitch, false);
+      
+    }, this._randomBetween(config.minInterval, config.maxInterval));
+    
+    this._intervals.push(interval);
+  }
+
+  /**
+   * Случайные паузы в действиях
+   * @private
+   */
+  _startRandomPauses() {
+    const config = BEHAVIOR_PATTERNS.RANDOM_PAUSES;
+    
+    const interval = setInterval(() => {
+      if (!this._isRunning) return;
+      
+      if (Math.random() < config.probability) {
+        const pauseDuration = this._randomBetween(config.minDuration, config.maxDuration);
+        
+        // Эмитим событие паузы для других модулей
+        this.eventBus?.emitEvent('antidetect:pause', { duration: pauseDuration });
+        
+        this.logger?.debug(`[AntiDetection] Random pause: ${pauseDuration}ms`);
+      }
+    }, 1000);
+    
+    this._intervals.push(interval);
+  }
+
+  /**
+   * Осмотр по сторонам
+   * @private
+   */
+  _startLookAround() {
+    const config = BEHAVIOR_PATTERNS.LOOK_AROUND;
+    
+    const interval = setInterval(async () => {
+      if (!this._isRunning || !this.bot?.entity) return;
+      
+      if (Math.random() < config.probability) {
+        const originalYaw = this.bot.entity.yaw;
+        
+        // Осматриваемся
+        for (let i = 0; i < 4; i++) {
+          const newYaw = originalYaw + (Math.PI / 2) * (i + 1);
+          await this.bot.look(newYaw, 0, true);
+          await this._delay(config.duration / 4);
+        }
+        
+        // Возвращаем взгляд
+        await this.bot.look(originalYaw, 0, true);
+        
+        this.logger?.debug('[AntiDetection] Looked around');
+      }
+    }, config.interval);
+    
+    this._intervals.push(interval);
+  }
+
+  /**
+   * Случайные прыжки
+   * @private
+   */
+  _startRandomJumps() {
+    const config = BEHAVIOR_PATTERNS.RANDOM_JUMPS;
+    
+    const interval = setInterval(() => {
+      if (!this._isRunning || !this.bot?.entity) return;
+      
+      if (Math.random() < config.probability) {
+        this.bot.setControlState('jump', true);
+        setTimeout(() => {
+          this.bot.setControlState('jump', false);
+        }, 200);
+        
+        this.logger?.debug('[AntiDetection] Random jump');
+      }
+    }, config.interval);
+    
+    this._intervals.push(interval);
+  }
+
+  /**
+   * Переключение предметов в руке
+   * @private
+   */
+  _startItemSwitch() {
+    const config = BEHAVIOR_PATTERNS.ITEM_SWITCH;
+    
+    const interval = setInterval(async () => {
+      if (!this._isRunning || !this.bot?.entity) return;
+      
+      if (Math.random() < config.probability) {
+        const items = this.bot.inventory.items();
+        if (items.length > 1) {
+          const randomItem = items[Math.floor(Math.random() * items.length)];
+          try {
+            await this.bot.equip(randomItem, 'hand');
+            this.logger?.debug(`[AntiDetection] Switched to ${randomItem.name}`);
+          } catch { /* ignore */ }
+        }
+      }
+    }, config.interval);
+    
+    this._intervals.push(interval);
+  }
+
+  /**
+   * Добавление человеческой задержки к действию
+   * @param {Function} action
+   * @returns {Promise<any>}
+   */
+  async withHumanDelay(action) {
+    // Случайная задержка перед действием
+    const delay = this._randomBetween(50, 300);
+    await this._delay(delay);
+    
+    // Выполняем действие
+    const result = await action();
+    
+    // Случайная задержка после действия
+    const postDelay = this._randomBetween(30, 150);
+    await this._delay(postDelay);
+    
+    this._actionCount++;
+    this._lastAction = Date.now();
+    
+    return result;
+  }
+
+  /**
+   * Проверка на подозрительную активность
+   * @returns {boolean}
+   */
+  isSuspiciousActivity() {
+    const sessionDuration = Date.now() - this._sessionStart;
+    const actionsPerMinute = (this._actionCount / sessionDuration) * 60000;
+    
+    // Слишком много действий в минуту — подозрительно
+    if (actionsPerMinute > 60) return true;
+    
+    // Слишком равномерные интервалы — подозрительно
+    // (в реальной реализации — анализ паттернов)
+    
+    return false;
+  }
+
+  /**
+   * @param {number} min
+   * @param {number} max
+   * @returns {number}
+   * @private
+   */
+  _randomBetween(min, max) {
+    return Math.floor(Math.random() * (max - min + 1)) + min;
+  }
+
+  /**
+   * @param {number} ms
+   * @private
+   */
+  _delay(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  /**
+   * Статистика
+   * @returns {Object}
+   */
+  getStats() {
+    return {
+      enabled: this.enabled,
+      isRunning: this._isRunning,
+      actionCount: this._actionCount,
+      sessionDuration: Date.now() - this._sessionStart
+    };
+  }
+}
+
+
+============================================================
+===== FILE: src/security/GriefProtection.js =====
+============================================================
+
+/**
+ * @file GriefProtection.js
+ * @description Защита территории от гриферов с автоматическим откатом
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../memory/SQLiteMemoryStorage.js').SQLiteMemoryStorage} SQLiteMemoryStorage
+ */
+
+/**
+ * @typedef {Object} ProtectedZone
+ * @property {string} id
+ * @property {string} name
+ * @property {Object} corner1
+ * @property {Object} corner2
+ * @property {string} owner
+ * @property {string[]} allowedPlayers
+ * @property {number} createdAt
+ */
+
+/**
+ * @typedef {Object} BlockSnapshot
+ * @property {Object} position
+ * @property {string} blockName
+ * @property {number} timestamp
+ */
+
+export class GriefProtection {
+  /**
+   * @param {Bot} bot
+   * @param {SQLiteMemoryStorage} storage
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   */
+  constructor(bot, storage, logger = undefined, eventBus = undefined, options = {}) {
+    this.bot = bot;
+    this.storage = storage;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.enabled = options.enabled ?? true;
+
+    /** @type {Map<string, ProtectedZone>} */
+    this._zones = new Map();
+    
+    /** @type {Map<string, BlockSnapshot[]>} */
+    this._snapshots = new Map();
+    
+    this._snapshotInterval = options.snapshotInterval || 60000;
+    this._maxSnapshotsPerZone = options.maxSnapshotsPerZone || 100;
+    
+    this._isMonitoring = false;
+    this._monitorInterval = null;
+  }
+
+  /**
+   * Инициализация — загрузка зон из БД
+   */
+  async init() {
+    try {
+      const zones = this.storage.load('protected_zones', []);
+      for (const zone of zones) {
+        this._zones.set(zone.id, zone);
+      }
+      this.logger?.info(`[GriefProtection] Loaded ${this._zones.size} protected zones`);
+    } catch (err) {
+      this.logger?.warn('[GriefProtection] Init failed', { error: err.message });
+    }
+  }
+
+  /**
+   * Создание защищённой зоны
+   * @param {string} name
+   * @param {Object} corner1
+   * @param {Object} corner2
+   * @param {string} owner
+   * @returns {ProtectedZone}
+   */
+  createZone(name, corner1, corner2, owner) {
+    const id = `zone_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    
+    const zone = {
+      id,
+      name,
+      corner1: { x: Math.min(corner1.x, corner2.x), y: Math.min(corner1.y, corner2.y), z: Math.min(corner1.z, corner2.z) },
+      corner2: { x: Math.max(corner1.x, corner2.x), y: Math.max(corner1.y, corner2.y), z: Math.max(corner1.z, corner2.z) },
+      owner,
+      allowedPlayers: [owner],
+      createdAt: Date.now()
+    };
+    
+    this._zones.set(id, zone);
+    this._persist();
+    
+    // Создаём начальный снапшот
+    this._takeSnapshot(id);
+    
+    this.logger?.info(`[GriefProtection] Zone "${name}" created`);
+    this.eventBus?.emitEvent('protection:zone_created', zone);
+    
+    return zone;
+  }
+
+  /**
+   * Удаление зоны
+   * @param {string} zoneId
+   * @returns {boolean}
+   */
+  removeZone(zoneId) {
+    const deleted = this._zones.delete(zoneId);
+    if (deleted) {
+      this._snapshots.delete(zoneId);
+      this._persist();
+      this.eventBus?.emitEvent('protection:zone_removed', { zoneId });
+    }
+    return deleted;
+  }
+
+  /**
+   * Проверка, находится ли позиция в защищённой зоне
+   * @param {Object} position
+   * @returns {ProtectedZone|null}
+   */
+  getZoneAt(position) {
+    for (const zone of this._zones.values()) {
+      if (this._isInZone(position, zone)) {
+        return zone;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Проверка, может ли игрок изменять блоки в зоне
+   * @param {string} playerName
+   * @param {Object} position
+   * @returns {boolean}
+   */
+  canModify(playerName, position) {
+    const zone = this.getZoneAt(position);
+    if (!zone) return true; // Нет зоны — можно
+    
+    return zone.allowedPlayers.includes(playerName) || zone.owner === playerName;
+  }
+
+  /**
+   * Добавление игрока в белый список зоны
+   * @param {string} zoneId
+   * @param {string} playerName
+   * @returns {boolean}
+   */
+  addAllowedPlayer(zoneId, playerName) {
+    const zone = this._zones.get(zoneId);
+    if (!zone) return false;
+    
+    if (!zone.allowedPlayers.includes(playerName)) {
+      zone.allowedPlayers.push(playerName);
+      this._persist();
+    }
+    return true;
+  }
+
+  /**
+   * Запуск мониторинга
+   */
+  startMonitoring() {
+    if (this._isMonitoring || !this.enabled) return;
+    this._isMonitoring = true;
+
+    this.logger?.info('[GriefProtection] Monitoring started');
+
+    // Периодические снапшоты
+    this._monitorInterval = setInterval(() => {
+      for (const zoneId of this._zones.keys()) {
+        this._takeSnapshot(zoneId);
+      }
+    }, this._snapshotInterval);
+
+    // Отслеживание изменений блоков
+    this.bot.on('blockUpdate', (oldBlock, newBlock) => {
+      this._handleBlockChange(oldBlock, newBlock);
+    });
+  }
+
+  /**
+   * Остановка мониторинга
+   */
+  stopMonitoring() {
+    this._isMonitoring = false;
+    if (this._monitorInterval) {
+      clearInterval(this._monitorInterval);
+      this._monitorInterval = null;
+    }
+  }
+
+  /**
+   * Обработка изменения блока
+   * @param {Object} oldBlock
+   * @param {Object} newBlock
+   * @private
+   */
+  _handleBlockChange(oldBlock, newBlock) {
+    if (!this._isMonitoring) return;
+    
+    const position = newBlock?.position || oldBlock?.position;
+    if (!position) return;
+
+    const zone = this.getZoneAt(position);
+    if (!zone) return;
+
+    // Проверяем, кто изменил блок (если возможно определить)
+    // В реальной реализации — анализ пакетов или событий
+    
+    // Если блок был разрушен в защищённой зоне
+    if (oldBlock && oldBlock.name !== 'air' && newBlock?.name === 'air') {
+      this.logger?.warn(`[GriefProtection] Block destroyed in zone "${zone.name}"`);
+      this.eventBus?.emitEvent('protection:block_destroyed', {
+        zone: zone.name,
+        position,
+        block: oldBlock.name
+      });
+    }
+  }
+
+  /**
+   * Создание снапшота зоны
+   * @param {string} zoneId
+   * @private
+   */
+  _takeSnapshot(zoneId) {
+    const zone = this._zones.get(zoneId);
+    if (!zone) return;
+
+    const snapshots = this._snapshots.get(zoneId) || [];
+    const snapshot = [];
+
+    // Сканируем блоки в зоне (ограниченно для производительности)
+    const step = 4;
+    for (let x = zone.corner1.x; x <= zone.corner2.x; x += step) {
+      for (let y = zone.corner1.y; y <= zone.corner2.y; y += step) {
+        for (let z = zone.corner1.z; z <= zone.corner2.z; z += step) {
+          const block = this.bot.blockAt({ x, y, z });
+          if (block && block.name !== 'air') {
+            snapshot.push({
+              position: { x, y, z },
+              blockName: block.name,
+              timestamp: Date.now()
+            });
+          }
+        }
+      }
+    }
+
+    snapshots.push(snapshot);
+    
+    // Ограничение количества снапшотов
+    while (snapshots.length > this._maxSnapshotsPerZone) {
+      snapshots.shift();
+    }
+    
+    this._snapshots.set(zoneId, snapshots);
+  }
+
+  /**
+   * Откат зоны к последнему снапшоту
+   * @param {string} zoneId
+   * @returns {Promise<boolean>}
+   */
+  async rollbackZone(zoneId) {
+    const zone = this._zones.get(zoneId);
+    const snapshots = this._snapshots.get(zoneId);
+    
+    if (!zone || !snapshots || snapshots.length === 0) {
+      return false;
+    }
+
+    const lastSnapshot = snapshots[snapshots.length - 1];
+    
+    this.logger?.info(`[GriefProtection] Rolling back zone "${zone.name}"...`);
+    this.eventBus?.emitEvent('protection:rollback_started', { zoneId });
+
+    // В реальной реализации — восстановление блоков
+    // Здесь только логируем
+    for (const block of lastSnapshot) {
+      this.logger?.debug(`[GriefProtection] Would restore ${block.blockName} at ${block.position.x},${block.position.y},${block.position.z}`);
+    }
+
+    this.eventBus?.emitEvent('protection:rollback_completed', { zoneId });
+    return true;
+  }
+
+  /**
+   * Проверка, в зоне ли позиция
+   * @param {Object} position
+   * @param {ProtectedZone} zone
+   * @returns {boolean}
+   * @private
+   */
+  _isInZone(position, zone) {
+    return position.x >= zone.corner1.x && position.x <= zone.corner2.x &&
+           position.y >= zone.corner1.y && position.y <= zone.corner2.y &&
+           position.z >= zone.corner1.z && position.z <= zone.corner2.z;
+  }
+
+  /**
+   * Персистентное сохранение
+   * @private
+   */
+  _persist() {
+    try {
+      this.storage.save('protected_zones', Array.from(this._zones.values()));
+    } catch (err) {
+      this.logger?.warn('[GriefProtection] Persist failed', { error: err.message });
+    }
+  }
+
+  /**
+   * Список всех зон
+   * @returns {ProtectedZone[]}
+   */
+  getZones() {
+    return Array.from(this._zones.values());
+  }
+
+  /**
+   * Статистика
+   * @returns {Object}
+   */
+  getStats() {
+    return {
+      totalZones: this._zones.size,
+      isMonitoring: this._isMonitoring,
+      totalSnapshots: Array.from(this._snapshots.values()).reduce((a, s) => a + s.length, 0)
+    };
+  }
+}
+
+
+============================================================
+===== FILE: src/security/TrapDetector.js =====
+============================================================
+
+/**
+ * @file TrapDetector.js
+ * @description Распознавание ловушек (TNT, лава, обсидиан)
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+/**
+ * Типы ловушек
+ */
+const TRAP_TYPES = Object.freeze({
+  TNT: 'tnt',
+  LAVA: 'lava',
+  OBSIDIAN_CAGE: 'obsidian_cage',
+  PITFALL: 'pitfall',
+  PRESSURE_PLATE: 'pressure_plate',
+  TRIPWIRE: 'tripwire',
+  DISPENSER: 'dispenser'
+});
+
+/**
+ * Опасные блоки и их типы ловушек
+ */
+const DANGEROUS_BLOCKS = Object.freeze({
+  tnt: TRAP_TYPES.TNT,
+  lava: TRAP_TYPES.LAVA,
+  obsidian: TRAP_TYPES.OBSIDIAN_CAGE,
+  stone_pressure_plate: TRAP_TYPES.PRESSURE_PLATE,
+  oak_pressure_plate: TRAP_TYPES.PRESSURE_PLATE,
+  tripwire: TRAP_TYPES.TRIPWIRE,
+  tripwire_hook: TRAP_TYPES.TRIPWIRE,
+  dispenser: TRAP_TYPES.DISPENSER
+});
+
+export class TrapDetector {
+  /**
+   * @param {Bot} bot
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {number} [options.scanRadius]
+   * @param {number} [options.scanInterval]
+   */
+  constructor(bot, logger = undefined, eventBus = undefined, options = {}) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.scanRadius = options.scanRadius || 10;
+    this.scanInterval = options.scanInterval || 2000;
+
+    this._isScanning = false;
+    this._scanTimer = null;
+    this._detectedTraps = new Map();
+  }
+
+  /**
+   * Запуск сканирования
+   */
+  start() {
+    if (this._isScanning) return;
+    this._isScanning = true;
+
+    this.logger?.info('[TrapDetector] Started');
+
+    this._scanTimer = setInterval(() => {
+      this._scanForTraps();
+    }, this.scanInterval);
+  }
+
+  /**
+   * Остановка
+   */
+  stop() {
+    this._isScanning = false;
+    if (this._scanTimer) {
+      clearInterval(this._scanTimer);
+      this._scanTimer = null;
+    }
+  }
+
+  /**
+   * Сканирование на ловушки
+   * @private
+   */
+  _scanForTraps() {
+    const pos = this.bot.entity?.position;
+    if (!pos) return;
+
+    const traps = [];
+
+    for (let dx = -this.scanRadius; dx <= this.scanRadius; dx++) {
+      for (let dy = -5; dy <= 5; dy++) {
+        for (let dz = -this.scanRadius; dz <= this.scanRadius; dz++) {
+          const blockPos = pos.offset(dx, dy, dz);
+          const block = this.bot.blockAt(blockPos);
+          
+          if (!block) continue;
+
+          const trapType = DANGEROUS_BLOCKS[block.name];
+          if (trapType) {
+            const trap = {
+              type: trapType,
+              position: { x: blockPos.x, y: blockPos.y, z: blockPos.z },
+              block: block.name,
+              distance: Math.sqrt(dx*dx + dy*dy + dz*dz).toFixed(1)
+            };
+            
+            const key = `${blockPos.x},${blockPos.y},${blockPos.z}`;
+            if (!this._detectedTraps.has(key)) {
+              this._detectedTraps.set(key, trap);
+              traps.push(trap);
+            }
+          }
+        }
+      }
+    }
+
+    // Проверка на обсидиановую клетку
+    const obsidianCage = this._detectObsidianCage(pos);
+    if (obsidianCage) {
+      traps.push(obsidianCage);
+    }
+
+    // Проверка на яму
+    const pitfall = this._detectPitfall(pos);
+    if (pitfall) {
+      traps.push(pitfall);
+    }
+
+    // Эмитим события для новых ловушек
+    for (const trap of traps) {
+      this.logger?.warn(`[TrapDetector] ${trap.type} detected at ${trap.position.x},${trap.position.y},${trap.position.z}`);
+      this.eventBus?.emitEvent('trap:detected', trap);
+    }
+  }
+
+  /**
+   * Обнаружение обсидиановой клетки
+   * @param {Object} pos
+   * @returns {Object|null}
+   * @private
+   */
+  _detectObsidianCage(pos) {
+    // Проверяем, окружены ли мы обсидианом
+    let obsidianCount = 0;
+    const checkRadius = 2;
+
+    for (let dx = -checkRadius; dx <= checkRadius; dx++) {
+      for (let dy = 0; dy <= 3; dy++) {
+        for (let dz = -checkRadius; dz <= checkRadius; dz++) {
+          if (dx === 0 && dz === 0) continue;
+          
+          const block = this.bot.blockAt(pos.offset(dx, dy, dz));
+          if (block?.name === 'obsidian') {
+            obsidianCount++;
+          }
+        }
+      }
+    }
+
+    // Если много обсидиана вокруг — возможно клетка
+    if (obsidianCount > 10) {
+      return {
+        type: TRAP_TYPES.OBSIDIAN_CAGE,
+        position: { x: pos.x, y: pos.y, z: pos.z },
+        block: 'obsidian',
+        distance: '0'
+      };
+    }
+
+    return null;
+  }
+
+  /**
+   * Обнаружение ямы
+   * @param {Object} pos
+   * @returns {Object|null}
+   * @private
+   */
+  _detectPitfall(pos) {
+    // Проверяем, есть ли под нами глубокая яма
+    let airCount = 0;
+    
+    for (let dy = -1; dy >= -10; dy--) {
+      const block = this.bot.blockAt(pos.offset(0, dy, 0));
+      if (block?.name === 'air' || block?.name === 'cave_air') {
+        airCount++;
+      } else {
+        break;
+      }
+    }
+
+    // Если под нами больше 5 блоков воздуха — яма
+    if (airCount > 5) {
+      return {
+        type: TRAP_TYPES.PITFALL,
+        position: { x: pos.x, y: pos.y - airCount, z: pos.z },
+        block: 'air',
+        distance: airCount.toString()
+      };
+    }
+
+    return null;
+  }
+
+  /**
+   * Проверка, безопасна ли позиция
+   * @param {Object} position
+   * @returns {{ safe: boolean, threats: Array }}
+   */
+  isPositionSafe(position) {
+    const threats = [];
+
+    for (let dx = -3; dx <= 3; dx++) {
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dz = -3; dz <= 3; dz++) {
+          const block = this.bot.blockAt(position.offset(dx, dy, dz));
+          
+          if (block && DANGEROUS_BLOCKS[block.name]) {
+            threats.push({
+              type: DANGEROUS_BLOCKS[block.name],
+              block: block.name,
+              offset: { x: dx, y: dy, z: dz }
+            });
+          }
+        }
+      }
+    }
+
+    return {
+      safe: threats.length === 0,
+      threats
+    };
+  }
+
+  /**
+   * Получение всех обнаруженных ловушек
+   * @returns {Array}
+   */
+  getDetectedTraps() {
+    return Array.from(this._detectedTraps.values());
+  }
+
+  /**
+   * Очистка истории ловушек
+   */
+  clearTraps() {
+    this._detectedTraps.clear();
+  }
+
+  /**
+   * Статистика
+   * @returns {Object}
+   */
+  getStats() {
+    const traps = Array.from(this._detectedTraps.values());
+    const byType = {};
+    
+    for (const trap of traps) {
+      byType[trap.type] = (byType[trap.type] || 0) + 1;
+    }
+
+    return {
+      totalTraps: traps.length,
+      byType,
+      isScanning: this._isScanning
+    };
+  }
+}
+
+
+================================================================================
+END OF GROUP - Total characters: 53,029
+Estimated tokens: ~13,257
+================================================================================

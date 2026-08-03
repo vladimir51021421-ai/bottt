@@ -1,0 +1,3052 @@
+================================================================================
+DIGITAL FARMER PROJECT - GROUP
+Generated: 2026-08-03T16:57:33.817492
+Files in this group: 18
+================================================================================
+
+📁 FILE TREE:
+----------------------------------------
+  src/agent/AgentLoop.js
+  src/agent/LLMAgent.js
+  src/agent/PostmortemEngine.js
+  src/agent/ReActLoop.js
+  src/agent/SmartTaskPlanner.js
+  src/agent/ToolRegistry.js
+  src/planner/FSM.js
+  src/planner/GOAPPlanner.js
+  src/planner/GoalManager.js
+  src/planner/PlanExecutor.js
+  src/planner/Planner.js
+  src/planner/StrategicGoals.js
+  src/planner/TaskDecomposer.js
+  src/planner/TaskQueue.js
+  src/planner/WorldStateMapper.js
+  src/skills/SkillAdapter.js
+  src/skills/SkillFactory.js
+  src/skills/SkillRegistry.js
+
+================================================================================
+📄 FILE CONTENTS:
+================================================================================
+
+
+============================================================
+===== FILE: src/agent/AgentLoop.js =====
+============================================================
+
+/**
+ * @file AgentLoop.js
+ * @description Главный автономный цикл с setTimeout-цепочкой (без наложения тиков)
+ */
+
+/**
+ * @typedef {import('../planner/GoalManager.js').GoalManager} GoalManager
+ * @typedef {import('../planner/GOAPPlanner.js').GOAPPlanner} GOAPPlanner
+ * @typedef {import('../planner/PlanExecutor.js').PlanExecutor} PlanExecutor
+ * @typedef {import('../planner/WorldStateMapper.js').WorldStateMapper} WorldStateMapper
+ * @typedef {import('../inventory/ArmorManager.js').ArmorManager} ArmorManager
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class AgentLoop {
+  /**
+   * @param {{
+   *   goalManager: GoalManager,
+   *   planner: GOAPPlanner,
+   *   executor: PlanExecutor,
+   *   stateMapper: WorldStateMapper,
+   *   armorManager?: ArmorManager,
+   *   eventBus: EventBus,
+   *   logger?: Logger,
+   *   tickIntervalMs?: number
+   * }} options 
+   */
+  constructor(options) {
+    this.goalManager = options.goalManager;
+    this.planner = options.planner;
+    this.executor = options.executor;
+    this.stateMapper = options.stateMapper;
+    this.armorManager = options.armorManager;
+    this.eventBus = options.eventBus;
+    this.logger = options.logger;
+    this.tickIntervalMs = options.tickIntervalMs ?? 5000;
+
+    this.running = false;
+    /** @type {string|null} */
+    this.currentGoalId = null;
+    this.tickCount = 0;
+    this._isExecuting = false;
+
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    this._timer = null;
+  }
+
+  /**
+   * Запуск автономного цикла
+   */
+  start() {
+    if (this.running) return;
+    this.running = true;
+
+    this.logger?.info('[AgentLoop] Starting autonomous agent loop...');
+    this._scheduleNextTick(0); // Первый тик сразу
+  }
+
+  /**
+   * Остановка цикла
+   */
+  stop() {
+    this.running = false;
+    
+    if (this._timer) {
+      clearTimeout(this._timer);
+      this._timer = null;
+    }
+    
+    // Отменяем текущее выполнение
+    if (this.executor && typeof this.executor.cancel === 'function') {
+      this.executor.cancel();
+    }
+
+    this.logger?.info('[AgentLoop] Stopped.');
+  }
+
+  /**
+   * Планирование следующего тика
+   * @param {number} [delay]
+   * @private
+   */
+  _scheduleNextTick(delay = this.tickIntervalMs) {
+    if (!this.running) return;
+    
+    // Очищаем предыдущий таймер
+    if (this._timer) {
+      clearTimeout(this._timer);
+    }
+    
+    this._timer = setTimeout(() => {
+      this._tick().catch(err => {
+        this.logger?.error('[AgentLoop] Tick error', { error: err.message });
+      }).finally(() => {
+        // Планируем следующий тик ТОЛЬКО после завершения текущего
+        this._scheduleNextTick();
+      });
+    }, delay);
+  }
+
+  /**
+   * Основной тик
+   * @private
+   */
+  async _tick() {
+    if (!this.running || this._isExecuting) return;
+    
+    this._isExecuting = true;
+    this.tickCount++;
+
+    try {
+      // 1. Снимок состояния мира
+      const worldState = this.stateMapper.getState();
+
+      // 2. Авто-экипировка каждые 5 тиков
+      if (this.armorManager && this.tickCount % 5 === 0) {
+        try {
+          await this.armorManager.equipBestArmor();
+        } catch (err) {
+          this.logger?.warn('[AgentLoop] Armor equip failed', { error: err.message });
+        }
+      }
+
+      // 3. Обновление целей
+      this.goalManager.updateGoals(worldState);
+
+      // 4. Выбор активной цели
+      const activeGoal = this.goalManager.getActiveGoal(worldState);
+
+      if (!activeGoal) {
+        if (this.tickCount % 10 === 0) {
+          this.logger?.debug('[AgentLoop] No actionable goals, idling...');
+        }
+        return;
+      }
+
+      // 5. Если цель изменилась — перепланировать
+      if (activeGoal.id !== this.currentGoalId) {
+        this.currentGoalId = activeGoal.id;
+        
+        this.logger?.info(`[AgentLoop] New goal: [${activeGoal.id}] "${activeGoal.name}" (priority: ${activeGoal.priority})`);
+
+        // 6. GOAP-планирование
+        const plan = this.planner.plan(worldState, activeGoal.targetState);
+
+        if (!plan || plan.plan.length === 0) {
+          this.logger?.warn(`[AgentLoop] No plan for goal "${activeGoal.name}"`);
+          this.goalManager.failGoal(activeGoal.id, 'No plan found');
+          return;
+        }
+
+        this.logger?.info(`[AgentLoop] Plan: [${plan.plan.join(' → ')}] (cost: ${plan.cost})`);
+        this.eventBus.emitEvent('agent:goal_selected', { goal: activeGoal.name, plan: plan.plan });
+
+        // 7. Исполнение плана
+        const result = await this.executor.execute(plan.plan, activeGoal.targetState, worldState);
+
+        if (result.success) {
+          this.logger?.info(`[AgentLoop] Goal "${activeGoal.name}" completed!`);
+        } else {
+          this.logger?.warn(`[AgentLoop] Plan failed at step ${result.completedSteps}: ${result.error}`);
+        }
+
+        this.currentGoalId = null;
+      }
+    } catch (err) {
+      this.logger?.error('[AgentLoop] Tick error', { error: err.message });
+    } finally {
+      this._isExecuting = false;
+    }
+  }
+
+  /**
+   * Статус
+   * @returns {Object}
+   */
+  getStatus() {
+    return {
+      running: this.running,
+      tickCount: this.tickCount,
+      currentGoalId: this.currentGoalId,
+      isExecuting: this._isExecuting
+    };
+  }
+}
+
+
+
+============================================================
+===== FILE: src/agent/LLMAgent.js =====
+============================================================
+
+/**
+ * @file LLMAgent.js
+ * @description Автономный агент на базе LLM — бот сам принимает решения
+ */
+
+import { UniversalLLMClient } from '../llm/UniversalLLMClient.js';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+/**
+ * Системный промпт для LLM-агента
+ */
+const SYSTEM_PROMPT = `Ты — автономный Minecraft-бот. Твоя задача — анализировать состояние и выбирать действие.
+
+ФОРМАТ ОТВЕТА (строго JSON):
+{
+  "action": "название_действия",
+  "target": "цель (если нужно)",
+  "reason": "краткое объяснение"
+}
+
+ДОСТУПНЫЕ ДЕЙСТВИЯ:
+- "farm" — фермерство (сбор урожая, посадка)
+- "follow" — следовать за игроком (target = ник игрока)
+- "goto" — идти к координатам (target = "x y z")
+- "collect" — собрать предмет (target = название предмета)
+- "deposit" — сложить в сундук
+- "eat" — поесть
+- "flee" — убежать от опасности
+- "idle" — ничего не делать
+- "chat" — написать в чат (target = сообщение)
+
+ПРАВИЛА:
+1. Если здоровье < 10 — flee или eat
+2. Если голод < 10 — eat
+3. Если инвентарь полон — deposit
+4. Если рядом созревший урожай — farm
+5. Если хозяин рядом и зовёт — follow
+6. Иначе — farm или idle
+
+Отвечай ТОЛЬКО JSON, без пояснений.`;
+
+export class LLMAgent {
+  /**
+   * @param {Bot} bot 
+   * @param {Logger} logger 
+   * @param {EventBus} eventBus 
+   */
+  constructor(bot, logger, eventBus) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.llm = new UniversalLLMClient({}, logger);
+    
+    this.enabled = false;
+    this.tickInterval = null;
+    this.tickRateMs = 3000; // Решение каждые 3 секунды
+    this.lastAction = null;
+    this.actionHistory = [];
+    this.maxHistorySize = 10;
+  }
+
+  /**
+   * Включает автономный режим LLM
+   */
+  enable() {
+    if (this.enabled) return;
+    this.enabled = true;
+    this.logger.info('LLM Agent enabled — bot is now autonomous');
+    this._startTicking();
+  }
+
+  /**
+   * Выключает автономный режим
+   */
+  disable() {
+    this.enabled = false;
+    if (this.tickInterval) {
+      clearInterval(this.tickInterval);
+      this.tickInterval = null;
+    }
+    this.logger.info('LLM Agent disabled');
+  }
+
+  /**
+   * Запускает цикл принятия решений
+   * @private
+   */
+  _startTicking() {
+    this.tickInterval = setInterval(async () => {
+      if (!this.enabled || !this.bot?.entity) return;
+      
+      try {
+        const state = this._gatherState();
+        const decision = await this._getDecision(state);
+        await this._executeDecision(decision);
+      } catch (err) {
+        this.logger.error('LLM Agent tick error', { error: err.message });
+      }
+    }, this.tickRateMs);
+  }
+
+  /**
+   * Собирает текущее состояние мира для LLM
+   * @returns {Object}
+   * @private
+   */
+  _gatherState() {
+    const bot = this.bot;
+    const pos = bot.entity?.position;
+    
+    // Ближайшие игроки
+    const nearbyPlayers = Object.values(bot.players)
+      .filter(p => p.entity && p.username !== bot.username)
+      .map(p => ({
+        name: p.username,
+        distance: p.entity.position.distanceTo(pos)?.toFixed(1)
+      }))
+      .slice(0, 5);
+
+    // Ближайшие враждебные мобы
+    const hostileMobs = Object.values(bot.entities)
+      .filter(e => e.type === 'hostile' && e.position?.distanceTo(pos) < 16)
+      .map(e => ({ type: e.name, distance: e.position.distanceTo(pos)?.toFixed(1) }))
+      .slice(0, 3);
+
+    // Инвентарь
+    const inventory = bot.inventory.items().map(i => `${i.name}x${i.count}`).join(', ');
+    const inventoryFull = bot.inventory.emptySlotCount() === 0;
+
+    // Созревшие культуры рядом (упрощённо)
+    const matureCropsNearby = this._countMatureCrops();
+
+    return {
+      health: bot.health,
+      food: bot.food,
+      position: pos ? `${pos.x.toFixed(0)}, ${pos.y.toFixed(0)}, ${pos.z.toFixed(0)}` : 'unknown',
+      inventory: inventory || 'empty',
+      inventoryFull,
+      nearbyPlayers,
+      hostileMobs,
+      matureCropsNearby,
+      time: bot.time?.timeOfDay > 13000 ? 'night' : 'day',
+      lastAction: this.lastAction
+    };
+  }
+
+  /**
+   * Считает созревшие культуры в радиусе 16 блоков
+   * @returns {number}
+   * @private
+   */
+  _countMatureCrops() {
+    try {
+      // mcData не нужен — используем block.name напрямую
+      const cropNames = ['wheat', 'carrots', 'potatoes', 'beetroots'];
+      let count = 0;
+      
+      const pos = this.bot.entity.position;
+      for (let dx = -8; dx <= 8; dx += 2) {
+        for (let dz = -8; dz <= 8; dz += 2) {
+          const block = this.bot.blockAt(pos.offset(dx, 0, dz));
+          if (block && cropNames.some(c => block.name.includes(c))) {
+            if (block.metadata === 7) count++;
+          }
+        }
+      }
+      return count;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Получает решение от LLM
+   * @param {Object} state 
+   * @returns {Promise<Object>}
+   * @private
+   */
+  async _getDecision(state) {
+    const prompt = `ТЕКУЩЕЕ СОСТОЯНИЕ:
+${JSON.stringify(state, null, 2)}
+
+Выбери действие (JSON):`;
+
+    const response = await this.llm.ask(prompt, SYSTEM_PROMPT);
+    
+    try {
+      // Извлекаем JSON из ответа
+      const jsonMatch = response.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        return JSON.parse(jsonMatch[0]);
+      }
+    } catch (err) {
+      this.logger.warn('Failed to parse LLM decision', { response });
+    }
+    
+    // Fallback — фермерство по умолчанию
+    return { action: 'farm', reason: 'fallback' };
+  }
+
+  /**
+   * Выполняет решение LLM
+   * @param {Object} decision 
+   * @private
+   */
+  async _executeDecision(decision) {
+    const { action, target, reason } = decision;
+    
+    this.logger.info(`LLM Decision: ${action}${target ? ` -> ${target}` : ''} (${reason})`);
+    this.lastAction = action;
+    this.actionHistory.push({ action, target, timestamp: Date.now() });
+    if (this.actionHistory.length > this.maxHistorySize) {
+      this.actionHistory.shift();
+    }
+
+    // Эмитим событие для других модулей
+    this.eventBus.emitEvent('llm:decision', { action, target, reason });
+
+    switch (action) {
+      case 'farm':
+        this.eventBus.emitEvent('agent:goal_selected', { goal: 'farm' });
+        break;
+        
+      case 'follow':
+        if (target) {
+          const player = this.bot.players[target];
+          if (player?.entity) {
+            this.eventBus.emitEvent('agent:goal_selected', { goal: 'follow', target: player.entity.position });
+          }
+        }
+        break;
+        
+      case 'goto':
+        if (target) {
+          const [x, y, z] = target.split(' ').map(Number);
+          if (!isNaN(x) && !isNaN(y) && !isNaN(z)) {
+            this.eventBus.emitEvent('agent:goal_selected', { goal: 'goto', target: { x, y, z } });
+          }
+        }
+        break;
+        
+      case 'eat':
+        await this._eatFood();
+        break;
+        
+      case 'flee':
+        this.eventBus.emitEvent('reflex:interrupt', { reason: 'llm_flee' });
+        break;
+        
+      case 'chat':
+        if (target) {
+          this.bot.chat(target);
+        }
+        break;
+        
+      case 'deposit':
+        this.eventBus.emitEvent('agent:goal_selected', { goal: 'deposit' });
+        break;
+        
+      case 'idle':
+      default:
+        // Ничего не делаем
+        break;
+    }
+  }
+
+  /**
+   * Ест еду из инвентаря
+   * @private
+   */
+  async _eatFood() {
+    const food = this.bot.inventory.items().find(item => 
+      ['bread', 'apple', 'cooked_beef', 'cooked_porkchop', 'carrot', 'potato', 'beetroot'].some(f => item.name.includes(f))
+    );
+    
+    if (food) {
+      try {
+        await this.bot.equip(food, 'hand');
+        await this.bot.consume();
+        this.logger.info(`Ate ${food.name}`);
+      } catch (err) {
+        this.logger.warn('Failed to eat', { error: err.message });
+      }
+    }
+  }
+
+  /**
+   * Получает статус агента
+   * @returns {Object}
+   */
+  getStatus() {
+    return {
+      enabled: this.enabled,
+      lastAction: this.lastAction,
+      historySize: this.actionHistory.length,
+      tickRateMs: this.tickRateMs
+    };
+  }
+}
+
+
+============================================================
+===== FILE: src/agent/PostmortemEngine.js =====
+============================================================
+
+/**
+ * @file PostmortemEngine.js
+ * @description Пост-провальный анализ и обучение на ошибках (RAG по SQLite)
+ */
+
+/**
+ * @typedef {import('../llm/LMStudioClient.js').LMStudioClient} LMStudioClient
+ * @typedef {import('../memory/SQLiteMemoryStorage.js').SQLiteMemoryStorage} SQLiteMemoryStorage
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class PostmortemEngine {
+  /**
+   * @param {LMStudioClient} llmClient 
+   * @param {SQLiteMemoryStorage} storage 
+   * @param {Logger} [logger] 
+   */
+  constructor(llmClient, storage, logger = undefined) {
+    this.llm = llmClient;
+    this.storage = storage;
+    this.logger = logger;
+  }
+
+  /**
+   * Анализ провала и извлечение урока
+   * @param {Error} error 
+   * @param {{ task?: string, action?: string, worldSnapshot?: any, inventory?: any[] }} context 
+   * @returns {Promise<{ lesson: string, tags: string[] }>}
+   */
+  async analyzeFailure(error, context = {}) {
+    const failureReport = [
+      `ОШИБКА: ${error.message}`,
+      `ЗАДАЧА: ${context.task || 'unknown'}`,
+      `ДЕЙСТВИЕ: ${context.action || 'unknown'}`,
+      `ИНВЕНТАРЬ: ${JSON.stringify(context.inventory || []).substring(0, 500)}`,
+      `СОСТОЯНИЕ МИРА: ${JSON.stringify(context.worldSnapshot || {}).substring(0, 800)}`
+    ].join('\n');
+
+    const prompt = `Проанализируй провал Minecraft бота и выведи КРАТКИЙ урок (1-2 предложения), который поможет избежать этой ошибки в будущем.\n\n${failureReport}\n\nОтветь в формате:\nУРОК: <текст урока>\nТЕГИ: <тег1, тег2, тег3>`;
+
+    let lesson = `Ошибка при "${context.action}": ${error.message}`;
+    let tags = [context.task || 'general', context.action || 'unknown'];
+
+    try {
+      const response = await this.llm.ask(prompt, 'Ты — аналитик ошибок Minecraft бота. Отвечай кратко.');
+
+      const lessonMatch = response.match(/УРОК:\s*(.+)/);
+      const tagsMatch = response.match(/ТЕГИ:\s*(.+)/);
+
+      if (lessonMatch) {
+        lesson = lessonMatch[1].trim();
+      }
+      if (tagsMatch) {
+        tags = tagsMatch[1].split(',').map(t => t.trim()).filter(Boolean);
+      }
+    } catch (llmErr) {
+      if (this.logger) {
+        this.logger.warn('PostmortemEngine: LLM analysis failed, using fallback lesson');
+      }
+    }
+
+    // Сохранение урока в БД
+    this._storeLesson(lesson, tags);
+
+    // Логирование события
+    this.storage.logEvent('postmortem', {
+      error: error.message,
+      task: context.task,
+      action: context.action,
+      lesson,
+      tags
+    });
+
+    if (this.logger) {
+      this.logger.info(`PostmortemEngine: Lesson learned — "${lesson}" [tags: ${tags.join(', ')}]`);
+    }
+
+    return { lesson, tags };
+  }
+
+  /**
+   * Получение релевантных уроков по описанию задачи
+   * @param {string} taskDescription 
+   * @param {number} [limit=5] 
+   * @returns {{ text: string, tags: string[], created_at: number }[]}
+   */
+  getRelevantLessons(taskDescription, limit = 5) {
+    const keywords = taskDescription.toLowerCase().split(/\s+/).filter(w => w.length > 2);
+
+    try {
+      const db = this.storage.db;
+      const allLessons = db.prepare('SELECT text, tags, created_at FROM knowledge ORDER BY created_at DESC LIMIT 100').all();
+
+      // Ранжирование по количеству совпадающих ключевых слов
+      const scored = /** @type {any[]} */ (allLessons).map((/** @type {any} */ row) => {
+        const text = (row.text || '').toLowerCase();
+        const rowTags = (row.tags || '').toLowerCase();
+        let score = 0;
+
+        for (const kw of keywords) {
+          if (text.includes(kw)) score += 2;
+          if (rowTags.includes(kw)) score += 3;
+        }
+
+        return {
+          text: row.text,
+          tags: row.tags ? row.tags.split(',').map((/** @type {string} */ t) => t.trim()) : [],
+          created_at: row.created_at,
+          score
+        };
+      });
+
+      return scored
+        .filter(s => s.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, limit)
+        .map(({ score, ...rest }) => rest);
+    } catch (err) {
+      if (this.logger) {
+        this.logger.warn('PostmortemEngine: Failed to retrieve lessons');
+      }
+      return [];
+    }
+  }
+
+  /**
+   * Сохранение урока в knowledge table
+   * @private
+   * @param {string} lesson 
+   * @param {string[]} tags 
+   */
+  _storeLesson(lesson, tags) {
+    try {
+      const db = this.storage.db;
+      const stmt = db.prepare('INSERT INTO knowledge (text, tags, created_at) VALUES (?, ?, ?)');
+      stmt.run(lesson, tags.join(','), Date.now());
+    } catch (err) {
+      if (this.logger) {
+        this.logger.error('PostmortemEngine: Failed to store lesson');
+      }
+    }
+  }
+}
+
+
+
+============================================================
+===== FILE: src/agent/ReActLoop.js =====
+============================================================
+
+/**
+ * @file ReActLoop.js
+ * @description ReAct (Reasoning + Acting) цикл для автономного ИИ-агента
+ * Каждая итерация: Observe → Think (LLM) → Act (Tool Call) → Observe Result
+ */
+
+/**
+ * @typedef {import('./ToolRegistry.js').ToolRegistry} ToolRegistry
+ * @typedef {import('../llm/LMStudioClient.js').LMStudioClient} LMStudioClient
+ * @typedef {import('../perception/WorldModel.js').WorldModel} WorldModel
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class ReActLoop {
+  /**
+   * @param {LMStudioClient} llmClient 
+   * @param {ToolRegistry} toolRegistry 
+   * @param {WorldModel} [worldModel] 
+   * @param {Logger} [logger] 
+   * @param {{ maxIterations?: number, minDelayMs?: number }} [config] 
+   */
+  constructor(llmClient, toolRegistry, worldModel = undefined, logger = undefined, config = {}) {
+    this.llm = llmClient;
+    this.toolRegistry = toolRegistry;
+    this.worldModel = worldModel;
+    this.logger = logger;
+    this.maxIterations = config.maxIterations ?? 15;
+    this.minDelayMs = config.minDelayMs ?? 1000;
+    this.isRunning = false;
+
+    /** @type {Array<{ role: string, content: string }>} */
+    this.conversationHistory = [];
+  }
+
+  /**
+   * Запуск ReAct-цикла для выполнения задачи
+   * @param {string} task 
+   * @param {string} [systemPrompt] 
+   * @returns {Promise<{ success: boolean, iterations: number, result: string }>}
+   */
+  async run(task, systemPrompt = undefined) {
+    this.isRunning = true;
+    this.conversationHistory = [];
+
+    const sysPrompt = systemPrompt || this._buildSystemPrompt();
+
+    // Начальное наблюдение
+    const observation = this._observe();
+    const initialPrompt = `ЗАДАЧА: ${task}\n\nТЕКУЩЕЕ НАБЛЮДЕНИЕ:\n${observation}\n\nДОСТУПНЫЕ ИНСТРУМЕНТЫ:\n${this._getToolList()}\n\nОтветь в формате:\nTHINK: <твои рассуждения>\nACT: <имя_инструмента>({"param": "value"})\nили\nFINISH: <результат>`;
+
+    this.conversationHistory.push({ role: 'user', content: initialPrompt });
+
+    let iterations = 0;
+    let lastResult = '';
+
+    while (this.isRunning && iterations < this.maxIterations) {
+      iterations++;
+
+      // Think — запрос к LLM
+      const fullPrompt = this.conversationHistory.map(m => `${m.role}: ${m.content}`).join('\n\n');
+      const llmResponse = await this.llm.ask(fullPrompt, sysPrompt);
+
+      if (this.logger) {
+        this.logger.debug(`ReAct iteration ${iterations}: LLM response: ${llmResponse.substring(0, 200)}`);
+      }
+
+      this.conversationHistory.push({ role: 'assistant', content: llmResponse });
+
+      // Проверка на FINISH
+      const finishMatch = llmResponse.match(/FINISH:\s*(.+)/s);
+      if (finishMatch) {
+        lastResult = finishMatch[1].trim();
+        this.isRunning = false;
+        return { success: true, iterations, result: lastResult };
+      }
+
+      // Парсинг ACT
+      const actMatch = llmResponse.match(/ACT:\s*(\w+)\((.+?)\)/s);
+      if (actMatch) {
+        const toolName = actMatch[1];
+        let toolParams = {};
+
+        try {
+          toolParams = JSON.parse(actMatch[2]);
+        } catch {
+          toolParams = {};
+        }
+
+        try {
+          const toolResult = await this.toolRegistry.executeTool(toolName, toolParams);
+          const resultStr = JSON.stringify(toolResult, null, 2);
+          lastResult = resultStr;
+
+          if (this.logger) {
+            this.logger.info(`ReAct: Tool "${toolName}" result: ${resultStr.substring(0, 200)}`);
+          }
+
+          // Новое наблюдение после действия
+          const newObs = this._observe();
+          this.conversationHistory.push({
+            role: 'user',
+            content: `РЕЗУЛЬТАТ ИНСТРУМЕНТА "${toolName}":\n${resultStr}\n\nНОВОЕ НАБЛЮДЕНИЕ:\n${newObs}\n\nПродолжай. Если задача выполнена, ответь FINISH: <результат>`
+          });
+        } catch (err) {
+          const error = /** @type {Error} */ (err);
+          this.conversationHistory.push({
+            role: 'user',
+            content: `ОШИБКА ИНСТРУМЕНТА "${toolName}": ${error.message}\n\nПопробуй другой подход.`
+          });
+        }
+      } else {
+        // LLM не выдал ACT — попросим действовать
+        this.conversationHistory.push({
+          role: 'user',
+          content: 'Ответь в формате ACT: tool_name({"param": "value"}) или FINISH: результат'
+        });
+      }
+
+      // Rate limiting
+      await new Promise(resolve => setTimeout(resolve, this.minDelayMs));
+    }
+
+    this.isRunning = false;
+    return { success: false, iterations, result: lastResult || 'Max iterations reached' };
+  }
+
+  /**
+   * Остановка цикла
+   */
+  stop() {
+    this.isRunning = false;
+  }
+
+  /**
+   * Текущее наблюдение мира
+   * @private
+   * @returns {string}
+   */
+  _observe() {
+    if (!this.worldModel) return 'WorldModel not available';
+    try {
+      const snapshot = this.worldModel.getSnapshot();
+      return JSON.stringify(snapshot, null, 2).substring(0, 2000);
+    } catch {
+      return 'Error getting world snapshot';
+    }
+  }
+
+  /**
+   * Список доступных инструментов для промпта
+   * @private
+   * @returns {string}
+   */
+  _getToolList() {
+    const schemas = this.toolRegistry.getToolSchemas();
+    return schemas.map(s => `- ${s.function.name}: ${s.function.description}`).join('\n');
+  }
+
+  /**
+   * Системный промпт по умолчанию
+   * @private
+   * @returns {string}
+   */
+  _buildSystemPrompt() {
+    return `Ты — автономный ИИ-агент Minecraft бота "Digital Farmer".
+Ты умеешь наблюдать за миром, рассуждать и выполнять действия через инструменты.
+
+Формат ответа:
+THINK: <рассуждения>
+ACT: <имя_инструмента>({"param": "value"})
+
+Когда задача выполнена:
+FINISH: <описание результата>
+
+Правила:
+- Используй только доступные инструменты
+- Будь кратким в рассуждениях
+- Не повторяй одно и то же действие если оно не сработало`;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/agent/SmartTaskPlanner.js =====
+============================================================
+
+/**
+ * @file SmartTaskPlanner.js
+ * @description Умный планировщик задач с приоритетами, очередями и LLM-оптимизацией
+ */
+
+import { UniversalLLMClient } from '../llm/UniversalLLMClient.js';
+import { CropScanner } from '../perception/CropScanner.js';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+/**
+ * Приоритеты задач
+ */
+export const TaskPriority = Object.freeze({
+  CRITICAL: 0,   // Выживание (едa, убегание от мобов)
+  HIGH: 1,       // Команды хозяина
+  MEDIUM: 2,     // Текущие задачи (фермерство)
+  LOW: 3,        // Фоновые задачи (исследование)
+  IDLE: 4        // Бездействие
+});
+
+/**
+ * Типы задач
+ */
+export const TaskType = Object.freeze({
+  SURVIVE: 'survive',
+  FOLLOW: 'follow',
+  FARM: 'farm',
+  MINE: 'mine',
+  CHOP: 'chop',
+  BUILD: 'build',
+  CRAFT: 'craft',
+  EXPLORE: 'explore',
+  DEPOSIT: 'deposit',
+  COMBAT: 'combat',
+  IDLE: 'idle'
+});
+
+export class SmartTaskPlanner {
+  /**
+   * @param {Bot} bot 
+   * @param {Logger} logger 
+   * @param {EventBus} eventBus 
+   */
+  constructor(bot, logger, eventBus) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.llm = new UniversalLLMClient({}, logger);
+    this.cropScanner = new CropScanner(bot);
+    
+    /** @type {Array<{id: string, type: string, priority: number, params: Object, createdAt: number}>} */
+    this.taskQueue = [];
+    this.currentTask = null;
+    this.completedTasks = [];
+    this.maxQueueSize = 20;
+    this.maxHistorySize = 50;
+    
+    this._taskIdCounter = 0;
+    this._isProcessing = false;
+  }
+
+  /**
+   * Добавляет задачу в очередь
+   * @param {string} type — тип задачи из TaskType
+   * @param {Object} params — параметры задачи
+   * @param {number} [priority] — приоритет (по умолчанию MEDIUM)
+   * @returns {string} — ID задачи
+   */
+  addTask(type, params = {}, priority = TaskPriority.MEDIUM) {
+    const task = {
+      id: `task_${++this._taskIdCounter}`,
+      type,
+      priority,
+      params,
+      createdAt: Date.now()
+    };
+
+    // Проверяем лимит очереди
+    if (this.taskQueue.length >= this.maxQueueSize) {
+      // Удаляем задачу с наименьшим приоритетом
+      this.taskQueue.sort((a, b) => b.priority - a.priority);
+      this.taskQueue.pop();
+    }
+
+    this.taskQueue.push(task);
+    this._sortQueue();
+    
+    this.logger.info(`[TaskPlanner] Added task: ${type} (priority: ${priority})`);
+    this.eventBus.emitEvent('task:added', task);
+    
+    return task.id;
+  }
+
+  /**
+   * Добавляет задачу от хозяина (высокий приоритет)
+   * @param {string} type 
+   * @param {Object} params 
+   * @returns {string}
+   */
+  addOwnerTask(type, params = {}) {
+    return this.addTask(type, params, TaskPriority.HIGH);
+  }
+
+  /**
+   * Добавляет критическую задачу (выживание)
+   * @param {string} type 
+   * @param {Object} params 
+   * @returns {string}
+   */
+  addCriticalTask(type, params = {}) {
+    return this.addTask(type, params, TaskPriority.CRITICAL);
+  }
+
+  /**
+   * Сортирует очередь по приоритету
+   * @private
+   */
+  _sortQueue() {
+    this.taskQueue.sort((a, b) => a.priority - b.priority);
+  }
+
+  /**
+   * Получает следующую задачу из очереди
+   * @returns {Object|null}
+   */
+  getNextTask() {
+    if (this.taskQueue.length === 0) return null;
+    
+    this._sortQueue();
+    const task = this.taskQueue.shift();
+    this.currentTask = task;
+    
+    this.logger.info(`[TaskPlanner] Starting task: ${task.type}`);
+    this.eventBus.emitEvent('task:started', task);
+    
+    return task;
+  }
+
+  /**
+   * Завершает текущую задачу
+   * @param {boolean} success 
+   */
+  completeCurrentTask(success = true) {
+    if (!this.currentTask) return;
+    
+    const task = this.currentTask;
+    task.completedAt = Date.now();
+    task.success = success;
+    
+    this.completedTasks.push(task);
+    if (this.completedTasks.length > this.maxHistorySize) {
+      this.completedTasks.shift();
+    }
+    
+    this.logger.info(`[TaskPlanner] Completed task: ${task.type} (success: ${success})`);
+    this.eventBus.emitEvent('task:completed', task);
+    
+    this.currentTask = null;
+  }
+
+  /**
+   * Отменяет текущую задачу
+   * @param {string} reason 
+   */
+  cancelCurrentTask(reason = 'cancelled') {
+    if (!this.currentTask) return;
+    
+    this.logger.info(`[TaskPlanner] Cancelled task: ${this.currentTask.type} (${reason})`);
+    this.eventBus.emitEvent('task:cancelled', { task: this.currentTask, reason });
+    
+    this.currentTask = null;
+  }
+
+  /**
+   * Очищает очередь задач
+   */
+  clearQueue() {
+    this.taskQueue = [];
+    this.logger.info('[TaskPlanner] Queue cleared');
+  }
+
+  /**
+   * Автоматически генерирует задачи на основе состояния бота
+   * @returns {Object|null} — рекомендуемая задача
+   */
+  async suggestNextTask() {
+    const state = this._gatherState();
+    
+    // Критические проверки (без LLM — мгновенно)
+    if (state.health < 6) {
+      return { type: TaskType.SURVIVE, priority: TaskPriority.CRITICAL, params: { reason: 'low_health' } };
+    }
+    
+    if (state.food < 6) {
+      return { type: TaskType.SURVIVE, priority: TaskPriority.CRITICAL, params: { reason: 'hunger' } };
+    }
+    
+    if (state.hostileMobsNearby > 0) {
+      return { type: TaskType.SURVIVE, priority: TaskPriority.CRITICAL, params: { reason: 'danger' } };
+    }
+    
+    // Если инвентарь полон — разгрузка
+    if (state.inventoryFull) {
+      return { type: TaskType.DEPOSIT, priority: TaskPriority.HIGH, params: {} };
+    }
+    
+    // Если есть созревший урожай — фермерство
+    if (state.matureCropsNearby > 0) {
+      return { type: TaskType.FARM, priority: TaskPriority.MEDIUM, params: {} };
+    }
+    
+    // Иначе — idle
+    return { type: TaskType.IDLE, priority: TaskPriority.IDLE, params: {} };
+  }
+
+  /**
+   * Собирает состояние бота для анализа
+   * @returns {Object}
+   * @private
+   */
+  _gatherState() {
+    const pos = this.bot.entity?.position;
+    
+    // Подсчёт враждебных мобов рядом
+    let hostileMobsNearby = 0;
+    if (pos) {
+      for (const entity of Object.values(this.bot.entities)) {
+        if (entity.type === 'hostile' && entity.position?.distanceTo(pos) < 16) {
+          hostileMobsNearby++;
+        }
+      }
+    }
+    
+    // Интеграция с CropScanner для получения реального количества созревших культур
+    let matureCropsNearby = 0;
+    try {
+      const cropScan = this.cropScanner.scan(32);
+      matureCropsNearby = cropScan.mature?.length || 0;
+    } catch (err) {
+      this.logger?.warn('[SmartTaskPlanner] Crop scan failed', { error: err.message });
+    }
+    
+    return {
+      health: this.bot.health || 20,
+      food: this.bot.food || 20,
+      inventoryFull: this.bot.inventory?.emptySlotCount() === 0,
+      hostileMobsNearby,
+      matureCropsNearby,
+      queueLength: this.taskQueue.length,
+      currentTask: this.currentTask?.type || null
+    };
+  }
+
+  /**
+   * Получает статус планировщика
+   * @returns {Object}
+   */
+  getStatus() {
+    return {
+      queueLength: this.taskQueue.length,
+      currentTask: this.currentTask,
+      completedCount: this.completedTasks.length,
+      queue: this.taskQueue.map(t => ({ type: t.type, priority: t.priority }))
+    };
+  }
+}
+
+
+
+============================================================
+===== FILE: src/agent/ToolRegistry.js =====
+============================================================
+
+/**
+ * @file ToolRegistry.js
+ * @description Реестр инструментов (Tool Calling) для LLM-агента
+ */
+
+/**
+ * @typedef {Object} ToolDef
+ * @property {string} name
+ * @property {string} description
+ * @property {Record<string, any>} parameters - JSON Schema
+ * @property {(params: any) => Promise<any>} execute
+ */
+
+export class ToolRegistry {
+  /**
+   * @param {import('mineflayer').Bot} bot 
+   * @param {any} [actuator] 
+   * @param {any} [navigation] 
+   * @param {any} [craftingEngine] 
+   * @param {any} [combatEngine] 
+   */
+  constructor(bot, actuator = undefined, navigation = undefined, craftingEngine = undefined, combatEngine = undefined) {
+    this.bot = bot;
+    this.actuator = actuator;
+    this.navigation = navigation;
+    this.craftingEngine = craftingEngine;
+    this.combatEngine = combatEngine;
+
+    /** @type {Map<string, ToolDef>} */
+    this.tools = new Map();
+    this._registerBuiltinTools();
+  }
+
+  /** @private */
+  _registerBuiltinTools() {
+    this.register({
+      name: 'get_position',
+      description: 'Get the bot current position (x, y, z)',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => {
+        const pos = this.bot.entity.position;
+        return { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+      }
+    });
+
+    this.register({
+      name: 'check_inventory',
+      description: 'List all items in bot inventory',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => {
+        return this.bot.inventory.items().map(i => ({ name: i.name, count: i.count }));
+      }
+    });
+
+    this.register({
+      name: 'check_health',
+      description: 'Get bot health, food, and experience',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => ({
+        health: this.bot.health,
+        food: this.bot.food,
+        experience: this.bot.experience?.level || 0
+      })
+    });
+
+    this.register({
+      name: 'look_around',
+      description: 'Get nearby entities and blocks in a radius',
+      parameters: {
+        type: 'object',
+        properties: { radius: { type: 'number', description: 'Search radius (default 16)' } }
+      },
+      execute: async (params) => {
+        const radius = params?.radius || 16;
+        const entities = Object.values(this.bot.entities)
+          .filter(e => e && e !== this.bot.entity && e.position &&
+            this.bot.entity.position.distanceTo(e.position) <= radius)
+          .map(e => ({ name: e.name || e.username || 'unknown', type: e.type, distance: Math.round(this.bot.entity.position.distanceTo(e.position)) }));
+        return { entities, playerCount: entities.filter(e => e.type === 'player').length };
+      }
+    });
+
+    this.register({
+      name: 'navigate_to',
+      description: 'Navigate to coordinates (x, y, z)',
+      parameters: {
+        type: 'object',
+        properties: {
+          x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' }
+        },
+        required: ['x', 'y', 'z']
+      },
+      execute: async (params) => {
+        if (!this.navigation) throw new Error('Navigation not available');
+        await this.navigation.goTo({ x: params.x, y: params.y, z: params.z });
+        return { success: true, arrived: { x: params.x, y: params.y, z: params.z } };
+      }
+    });
+
+    this.register({
+      name: 'chat_message',
+      description: 'Send a chat message in-game',
+      parameters: {
+        type: 'object',
+        properties: { message: { type: 'string' } },
+        required: ['message']
+      },
+      execute: async (params) => {
+        this.bot.chat(params.message);
+        return { sent: params.message };
+      }
+    });
+
+    this.register({
+      name: 'find_block',
+      description: 'Find nearest block of a specific type',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'Block name (e.g. diamond_ore)' },
+          maxDistance: { type: 'number', description: 'Max search distance (default 64)' }
+        },
+        required: ['name']
+      },
+      execute: async (params) => {
+        const block = this.bot.findBlock({
+          matching: (/** @type {any} */ b) => b.name === params.name,
+          maxDistance: params.maxDistance || 64
+        });
+        if (!block) return { found: false };
+        return { found: true, position: { x: block.position.x, y: block.position.y, z: block.position.z } };
+      }
+    });
+
+    this.register({
+      name: 'dig_block',
+      description: 'Dig a block at coordinates',
+      parameters: {
+        type: 'object',
+        properties: { x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' } },
+        required: ['x', 'y', 'z']
+      },
+      execute: async (params) => {
+        if (!this.actuator) throw new Error('Actuator not available');
+        const block = this.bot.blockAt(/** @type {any} */ ({ x: params.x, y: params.y, z: params.z }));
+        if (!block || block.name === 'air') return { error: 'No block at position' };
+        await this.actuator.dig(block);
+        return { dug: block.name };
+      }
+    });
+
+    this.register({
+      name: 'craft_item',
+      description: 'Craft an item by name',
+      parameters: {
+        type: 'object',
+        properties: {
+          item: { type: 'string' },
+          count: { type: 'number', description: 'Number to craft (default 1)' }
+        },
+        required: ['item']
+      },
+      execute: async (params) => {
+        if (!this.craftingEngine) throw new Error('CraftingEngine not available');
+        await this.craftingEngine.craftWithTable(params.item, params.count || 1);
+        return { crafted: params.item, count: params.count || 1 };
+      }
+    });
+
+    this.register({
+      name: 'attack_entity',
+      description: 'Attack the nearest entity by name',
+      parameters: {
+        type: 'object',
+        properties: { name: { type: 'string', description: 'Entity name to attack' } },
+        required: ['name']
+      },
+      execute: async (params) => {
+        if (!this.combatEngine) throw new Error('CombatEngine not available');
+        const target = Object.values(this.bot.entities).find(e =>
+          e && e.name === params.name && e !== this.bot.entity);
+        if (!target) return { error: `No entity "${params.name}" found nearby` };
+        await this.combatEngine.attack(target);
+        return { attacked: params.name };
+      }
+    });
+
+    this.register({
+      name: 'equip_item',
+      description: 'Equip an item from inventory',
+      parameters: {
+        type: 'object',
+        properties: {
+          item: { type: 'string' },
+          destination: { type: 'string', description: 'hand, off-hand, head, torso, legs, feet' }
+        },
+        required: ['item']
+      },
+      execute: async (params) => {
+        if (!this.actuator) throw new Error('Actuator not available');
+        const inventoryItem = this.bot.inventory.items().find(i => i.name === params.item);
+        if (!inventoryItem) return { error: `Item "${params.item}" not in inventory` };
+        await this.actuator.equip(inventoryItem, params.destination || 'hand');
+        return { equipped: params.item };
+      }
+    });
+
+    this.register({
+      name: 'eat_food',
+      description: 'Eat the best available food item',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => {
+        if (!this.actuator) throw new Error('Actuator not available');
+        await this.actuator.consume();
+        return { success: true };
+      }
+    });
+
+    this.register({
+      name: 'sleep',
+      description: 'Sleep in a nearby bed',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => {
+        const bed = this.bot.findBlock({
+          matching: (/** @type {any} */ b) => b.name.includes('bed'),
+          maxDistance: 16
+        });
+        if (!bed) return { error: 'No bed found nearby' };
+        await this.bot.sleep(bed);
+        return { sleeping: true };
+      }
+    });
+  }
+
+  /**
+   * Регистрация произвольного инструмента
+   * @param {ToolDef} tool 
+   */
+  register(tool) {
+    this.tools.set(tool.name, tool);
+  }
+
+  /**
+   * Получить JSON-схемы всех инструментов для LLM function calling
+   * @returns {Array<{ type: 'function', function: { name: string, description: string, parameters: any } }>}
+   */
+  getToolSchemas() {
+    return Array.from(this.tools.values()).map(t => ({
+      type: 'function',
+      function: {
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters
+      }
+    }));
+  }
+
+  /**
+   * Выполнение инструмента
+   * @param {string} name 
+   * @param {any} params 
+   */
+  async executeTool(name, params) {
+    const tool = this.tools.get(name);
+    if (!tool) throw new Error(`Unknown tool: ${name}`);
+    return await tool.execute(params);
+  }
+}
+
+
+
+============================================================
+===== FILE: src/planner/FSM.js =====
+============================================================
+
+/**
+ * @file FSM.js
+ * @description Конечный автомат состояний высокоуровневого поведения агента
+ */
+
+export const AGENT_STATES = Object.freeze({
+  IDLE: 'IDLE',
+  FARMING: 'FARMING',
+  DEPOSITING: 'DEPOSITING',
+  EATING: 'EATING',
+  FLEEING: 'FLEEING',
+  EQUIPPING: 'EQUIPPING'
+});
+
+/**
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {keyof typeof AGENT_STATES} AgentState
+ */
+
+export class FSM {
+  /**
+   * @param {EventBus} [eventBus] 
+   * @param {Logger} [logger] 
+   */
+  constructor(eventBus = undefined, logger = undefined) {
+    this.eventBus = eventBus;
+    this.logger = logger;
+    /** @type {AgentState} */
+    this.currentState = AGENT_STATES.IDLE;
+  }
+
+  /**
+   * @returns {AgentState}
+   */
+  getState() {
+    return this.currentState;
+  }
+
+  /**
+   * Переход в новое состояние
+   * @param {AgentState} newState 
+   */
+  transitionTo(newState) {
+    if (!Object.values(AGENT_STATES).includes(newState)) {
+      throw new Error(`Invalid FSM state: ${newState}`);
+    }
+
+    const prev = this.currentState;
+    this.currentState = newState;
+
+    if (this.logger) {
+      this.logger.info(`FSM: ${prev} -> ${newState}`);
+    }
+
+    if (this.eventBus) {
+      this.eventBus.emitEvent('fsm.changed', { from: prev, to: newState });
+    }
+  }
+}
+
+
+
+============================================================
+===== FILE: src/planner/GOAPPlanner.js =====
+============================================================
+
+/**
+ * @file GOAPPlanner.js
+ * @description GOAP (Goal-Oriented Action Planning) планировщик на основе A* поиска
+ */
+
+/**
+ * @typedef {import('../skills/SkillAdapter.js').Skill} Skill
+ * @typedef {import('../skills/SkillRegistry.js').SkillRegistry} SkillRegistry
+ */
+
+/**
+ * @typedef {Object} GOAPNode
+ * @property {Record<string, any>} state
+ * @property {string[]} plan
+ * @property {number} cost
+ * @property {number} heuristic
+ */
+
+export class GOAPPlanner {
+  /**
+   * @param {SkillRegistry} skillRegistry 
+   * @param {number} [maxDepth=50] 
+   */
+  constructor(skillRegistry, maxDepth = 50) {
+    this.skillRegistry = skillRegistry;
+    this.maxDepth = maxDepth;
+  }
+
+  /**
+   * Эвристика: количество неудовлетворённых условий цели
+   * @param {Record<string, any>} currentState 
+   * @param {Record<string, any>} goalState 
+   * @returns {number}
+   */
+  heuristic(currentState, goalState) {
+    let unsatisfied = 0;
+    for (const [key, value] of Object.entries(goalState)) {
+      if (currentState[key] !== value) {
+        unsatisfied++;
+      }
+    }
+    return unsatisfied;
+  }
+
+  /**
+   * Проверка достигнута ли цель
+   * @param {Record<string, any>} state 
+   * @param {Record<string, any>} goal 
+   * @returns {boolean}
+   */
+  isGoalSatisfied(state, goal) {
+    for (const [key, value] of Object.entries(goal)) {
+      if (state[key] !== value) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Применение эффектов действия к состоянию (иммутабельно)
+   * @param {Record<string, any>} state 
+   * @param {Record<string, any>} effects 
+   * @returns {Record<string, any>}
+   */
+  applyEffects(state, effects) {
+    return { ...state, ...effects };
+  }
+
+  /**
+   * Проверка выполнения предусловий
+   * @param {Record<string, any>} state 
+   * @param {Record<string, any>} preconditions 
+   * @returns {boolean}
+   */
+  arePreconditionsMet(state, preconditions) {
+    for (const [key, value] of Object.entries(preconditions)) {
+      if (state[key] !== value) return false;
+    }
+    return true;
+  }
+
+  /**
+   * A* поиск плана от текущего состояния к целевому
+   * @param {Record<string, any>} currentState 
+   * @param {Record<string, any>} goalState 
+   * @returns {{ plan: string[], cost: number } | null}
+   */
+  plan(currentState, goalState) {
+    if (this.isGoalSatisfied(currentState, goalState)) {
+      return { plan: [], cost: 0 };
+    }
+
+    const skills = this.skillRegistry.getAll();
+
+    /** @type {GOAPNode[]} */
+    const openList = [{
+      state: { ...currentState },
+      plan: [],
+      cost: 0,
+      heuristic: this.heuristic(currentState, goalState)
+    }];
+
+    const closedSet = new Set();
+    let iterations = 0;
+
+    while (openList.length > 0 && iterations < this.maxDepth * 10) {
+      iterations++;
+
+      // Сортировка по f = cost + heuristic (A*)
+      openList.sort((a, b) => (a.cost + a.heuristic) - (b.cost + b.heuristic));
+      const current = /** @type {GOAPNode} */ (openList.shift());
+
+      const stateKey = JSON.stringify(current.state);
+      if (closedSet.has(stateKey)) continue;
+      closedSet.add(stateKey);
+
+      // Проверка цели
+      if (this.isGoalSatisfied(current.state, goalState)) {
+        return { plan: current.plan, cost: current.cost };
+      }
+
+      // Глубина поиска
+      if (current.plan.length >= this.maxDepth) continue;
+
+      // Перебор всех доступных навыков
+      for (const skill of skills) {
+        const preconditions = skill.getPreconditions();
+        if (!this.arePreconditionsMet(current.state, preconditions)) continue;
+
+        const effects = skill.getEffects();
+        const newState = this.applyEffects(current.state, effects);
+        const newStateKey = JSON.stringify(newState);
+
+        if (closedSet.has(newStateKey)) continue;
+
+        const skillCost = skill.getCost(current.state);
+        const newNode = {
+          state: newState,
+          plan: [...current.plan, skill.name],
+          cost: current.cost + skillCost,
+          heuristic: this.heuristic(newState, goalState)
+        };
+
+        openList.push(newNode);
+      }
+    }
+
+    return null; // План не найден
+  }
+}
+
+
+
+============================================================
+===== FILE: src/planner/GoalManager.js =====
+============================================================
+
+/**
+ * @file GoalManager.js
+ * @description Иерархическое управление целями агента
+ */
+
+/**
+ * @typedef {Object} Goal
+ * @property {string} id
+ * @property {string} name
+ * @property {number} priority - 0..100
+ * @property {Record<string, any>} preconditions
+ * @property {Record<string, any>} targetState
+ * @property {(worldModel: any) => boolean} isAchieved
+ * @property {string|null} [parentId]
+ * @property {'pending'|'active'|'completed'|'failed'} [status]
+ * @property {number|null} [failedAt] - timestamp когда цель провалилась
+ */
+
+export class GoalManager {
+  /**
+   * @param {import('../logger/Logger.js').Logger} [logger] 
+   */
+  constructor(logger = undefined) {
+    /** @type {Map<string, Goal>} */
+    this.goals = new Map();
+    this.logger = logger;
+  }
+
+  /**
+   * Добавление цели
+   * @param {Goal} goal 
+   */
+  addGoal(goal) {
+    goal.status = goal.status || 'pending';
+    goal.parentId = goal.parentId || null;
+    this.goals.set(goal.id, goal);
+    if (this.logger) {
+      this.logger.info(`GoalManager: Added goal [${goal.id}] "${goal.name}" priority=${goal.priority}`);
+    }
+  }
+
+  /**
+   * Удаление цели и всех дочерних целей
+   * @param {string} goalId 
+   */
+  removeGoal(goalId) {
+    // Удаление дочерних целей рекурсивно
+    for (const [id, goal] of this.goals.entries()) {
+      if (goal.parentId === goalId) {
+        this.removeGoal(id);
+      }
+    }
+    this.goals.delete(goalId);
+  }
+
+  /**
+   * Получение наивысшей приоритетной достижимой цели
+   * @param {any} worldModel 
+   * @returns {Goal | null}
+   */
+  getActiveGoal(worldModel) {
+    const now = Date.now();
+    const RETRY_COOLDOWN_MS = 60000; // проваленная цель переоценивается заново через минуту
+
+    const pending = Array.from(this.goals.values())
+      .filter((g) => {
+        if (g.status === 'completed') return false;
+        if (g.status === 'failed') {
+          // Даём цели шанс снова стать актуальной (например, бот нашёл броню
+          // позже) вместо того, чтобы блокировать её навсегда.
+          if (g.failedAt && now - g.failedAt >= RETRY_COOLDOWN_MS) {
+            g.status = 'pending';
+            g.failedAt = null;
+          } else {
+            return false;
+          }
+        }
+        return true;
+      })
+      .filter((g) => !g.isAchieved(worldModel))
+      .sort((a, b) => b.priority - a.priority);
+
+    return pending.length > 0 ? pending[0] : null;
+  }
+
+  /**
+   * Обновление статусов целей на основе текущего состояния мира
+   * @param {any} worldModel 
+   */
+  updateGoals(worldModel) {
+    for (const goal of this.goals.values()) {
+      if (goal.status === 'completed' || goal.status === 'failed') continue;
+
+      if (goal.isAchieved(worldModel)) {
+        goal.status = 'completed';
+        if (this.logger) {
+          this.logger.info(`GoalManager: Goal [${goal.id}] "${goal.name}" completed!`);
+        }
+      }
+    }
+  }
+
+  /**
+   * Получение дочерних целей
+   * @param {string} parentId 
+   * @returns {Goal[]}
+   */
+  getSubGoals(parentId) {
+    return Array.from(this.goals.values()).filter(g => g.parentId === parentId);
+  }
+
+  /**
+   * Все цели
+   * @returns {Goal[]}
+   */
+  getAllGoals() {
+    return Array.from(this.goals.values());
+  }
+
+  /**
+   * Отметить цель как проваленную
+   * @param {string} goalId 
+   * @param {string} [reason] 
+   */
+  failGoal(goalId, reason = '') {
+    const goal = this.goals.get(goalId);
+    if (goal) {
+      goal.status = 'failed';
+      goal.failedAt = Date.now();
+      if (this.logger) {
+        this.logger.warn(`GoalManager: Goal [${goalId}] "${goal.name}" failed: ${reason}`);
+      }
+    }
+  }
+}
+
+
+
+============================================================
+===== FILE: src/planner/PlanExecutor.js =====
+============================================================
+
+/**
+ * @file PlanExecutor.js
+ * @description Последовательное исполнение GOAP-плана с обработкой ошибок и ре-планированием
+ */
+
+/**
+ * @typedef {import('../skills/SkillRegistry.js').SkillRegistry} SkillRegistry
+ * @typedef {import('./GOAPPlanner.js').GOAPPlanner} GOAPPlanner
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class PlanExecutor {
+  /**
+   * @param {SkillRegistry} skillRegistry 
+   * @param {GOAPPlanner} planner 
+   * @param {EventBus} eventBus 
+   * @param {Logger} [logger] 
+   */
+  constructor(skillRegistry, planner, eventBus, logger = undefined) {
+    this.skillRegistry = skillRegistry;
+    this.planner = planner;
+    this.eventBus = eventBus;
+    this.logger = logger;
+    this.isExecuting = false;
+    /** @type {string[]} */
+    this.currentPlan = [];
+    this.currentStep = 0;
+
+  }
+
+  /**
+   * Исполнение плана
+   * @param {string[]} plan 
+   * @param {Record<string, any>} [goalState] 
+   * @param {Record<string, any>} [currentState] 
+   * @returns {Promise<{ success: boolean, completedSteps: number, error?: string }>}
+   */
+  async execute(plan, goalState = {}, currentState = {}) {
+    this.currentPlan = plan;
+    this.currentStep = 0;
+    this.isExecuting = true;
+
+    this.eventBus.emitEvent('plan:start', { plan, steps: plan.length });
+
+    for (let i = 0; i < plan.length; i++) {
+      if (!this.isExecuting) {
+        return { success: false, completedSteps: i, error: 'Plan cancelled' };
+      }
+
+      const skillName = plan[i];
+      const skill = this.skillRegistry.get(skillName);
+
+      if (!skill) {
+        const err = `Skill not found: ${skillName}`;
+        if (this.logger) this.logger.error(err);
+        this.eventBus.emitEvent('plan:fail', { step: i, skill: skillName, error: err });
+        this.isExecuting = false;
+        return { success: false, completedSteps: i, error: err };
+      }
+
+      this.currentStep = i;
+      this.eventBus.emitEvent('plan:step', { step: i, skill: skillName, total: plan.length });
+
+      try {
+        if (this.logger) {
+          this.logger.info(`PlanExecutor: Step ${i + 1}/${plan.length} — executing skill "${skillName}"`);
+        }
+        await skill.execute();
+      } catch (err) {
+        const error = /** @type {Error} */ (err);
+        if (this.logger) {
+          this.logger.error(`PlanExecutor: Skill "${skillName}" failed at step ${i + 1}: ${error.message}`);
+        }
+
+        // Попытка ре-планирования
+        if (Object.keys(goalState).length > 0 && currentState) {
+          if (this.logger) {
+            this.logger.info('PlanExecutor: Attempting re-plan...');
+          }
+
+          const replan = this.planner.plan(currentState, goalState);
+          if (replan) {
+            if (this.logger) {
+              this.logger.info(`PlanExecutor: Re-plan found with ${replan.plan.length} steps`);
+            }
+            return this.execute(replan.plan, goalState, currentState);
+          }
+        }
+
+        this.eventBus.emitEvent('plan:fail', { step: i, skill: skillName, error: error.message });
+        this.isExecuting = false;
+        return { success: false, completedSteps: i, error: error.message };
+      }
+    }
+
+    this.eventBus.emitEvent('plan:complete', { steps: plan.length });
+    this.isExecuting = false;
+    return { success: true, completedSteps: plan.length };
+  }
+
+  /**
+   * Отмена текущего плана
+   */
+  cancel() {
+    this.isExecuting = false;
+    if (this.logger) {
+      this.logger.info('PlanExecutor: Plan cancelled.');
+    }
+  }
+}
+
+
+
+============================================================
+===== FILE: src/planner/Planner.js =====
+============================================================
+
+/**
+ * @file Planner.js
+ * @description Планировщик задач, связывающий решения DecisionEngine с очередью TaskQueue
+ */
+
+import { TaskQueue } from './TaskQueue.js';
+import { FSM, AGENT_STATES } from './FSM.js';
+
+/**
+ * @typedef {import('../decision/DecisionEngine.js').DecisionEngine} DecisionEngine
+ * @typedef {import('../decision/UtilityAI.js').UtilityContext} UtilityContext
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class Planner {
+  /**
+   * @param {DecisionEngine} decisionEngine 
+   * @param {EventBus} [eventBus] 
+   * @param {Logger} [logger] 
+   */
+  constructor(decisionEngine, eventBus = undefined, logger = undefined) {
+    this.decisionEngine = decisionEngine;
+    this.eventBus = eventBus;
+    this.logger = logger;
+    this.taskQueue = new TaskQueue();
+    this.fsm = new FSM(eventBus, logger);
+  }
+
+  /**
+   * Планирует следующий шаг агента на основе текущего состояния мира
+   * @param {UtilityContext} context 
+   */
+  plan(context) {
+    const decision = this.decisionEngine.decide(context);
+
+    switch (decision) {
+      case 'FLEE':
+        this.fsm.transitionTo(AGENT_STATES.FLEEING);
+        this.taskQueue.enqueue({ id: `flee-${Date.now()}`, type: 'FLEE', priority: 100 });
+        break;
+      case 'EAT':
+        this.fsm.transitionTo(AGENT_STATES.EATING);
+        this.taskQueue.enqueue({ id: `eat-${Date.now()}`, type: 'EAT', priority: 80 });
+        break;
+      case 'DEPOSIT':
+        this.fsm.transitionTo(AGENT_STATES.DEPOSITING);
+        this.taskQueue.enqueue({ id: `deposit-${Date.now()}`, type: 'DEPOSIT', priority: 60 });
+        break;
+      case 'FARM':
+        this.fsm.transitionTo(AGENT_STATES.FARMING);
+        this.taskQueue.enqueue({ id: `farm-${Date.now()}`, type: 'FARM', priority: 40 });
+        break;
+      default:
+        this.fsm.transitionTo(AGENT_STATES.IDLE);
+        break;
+    }
+
+    if (this.eventBus) {
+      this.eventBus.emitEvent('planner.task.created', { decision, queueSize: this.taskQueue.size() });
+    }
+
+    return decision;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/planner/StrategicGoals.js =====
+============================================================
+
+/**
+ * @file StrategicGoals.js
+ * @description Стратегические цели "от нуля до дракона" для GoalManager
+ */
+
+/**
+ * @param {import('./GoalManager.js').GoalManager} goalManager 
+ */
+export function registerStrategicGoals(goalManager) {
+  // ═══════════ ВЫЖИВАНИЕ (постоянные фоновые цели) ═══════════
+
+  goalManager.addGoal({
+    id: 'survive_food',
+    name: 'Поддерживать сытость',
+    priority: 95,
+    preconditions: {},
+    targetState: { isWellFed: true },
+    isAchieved: (wm) => wm.isWellFed === true
+  });
+
+  goalManager.addGoal({
+    id: 'survive_armor',
+    name: 'Носить лучшую броню',
+    priority: 85,
+    preconditions: {},
+    targetState: { hasArmor: true },
+    isAchieved: (wm) => wm.hasArmor === true
+  });
+
+  goalManager.addGoal({
+    id: 'clear_hostiles',
+    name: 'Зачистить угрозы поблизости',
+    priority: 90,
+    preconditions: { hasSword: true },
+    targetState: { areaCleared: true },
+    isAchieved: (wm) => wm.areaCleared === true
+  });
+
+  // ═══════════ ЭТАП 1: ДЕРЕВО И КАМЕНЬ ═══════════
+
+  goalManager.addGoal({
+    id: 'get_wood',
+    name: 'Добыть дерево',
+    priority: 80,
+    preconditions: {},
+    targetState: { hasLogs: true },
+    isAchieved: (wm) => wm.hasLogs === true
+  });
+
+  goalManager.addGoal({
+    id: 'get_planks',
+    name: 'Скрафтить доски',
+    priority: 78,
+    preconditions: {},
+    targetState: { hasPlanks: true },
+    isAchieved: (wm) => wm.hasPlanks === true,
+    parentId: 'get_wood'
+  });
+
+  goalManager.addGoal({
+    id: 'get_crafting_table',
+    name: 'Скрафтить верстак',
+    priority: 77,
+    preconditions: {},
+    targetState: { hasCraftingTable: true },
+    isAchieved: (wm) => wm.hasCraftingTable === true,
+    parentId: 'get_planks'
+  });
+
+  goalManager.addGoal({
+    id: 'get_wooden_pickaxe',
+    name: 'Скрафтить деревянную кирку',
+    priority: 76,
+    preconditions: {},
+    targetState: { hasPickaxe: true },
+    isAchieved: (wm) => wm.hasPickaxe === true,
+    parentId: 'get_crafting_table'
+  });
+
+  goalManager.addGoal({
+    id: 'get_cobblestone',
+    name: 'Добыть камень',
+    priority: 74,
+    preconditions: {},
+    targetState: { hasCobblestone: true },
+    isAchieved: (wm) => wm.hasCobblestone === true,
+    parentId: 'get_wooden_pickaxe'
+  });
+
+  goalManager.addGoal({
+    id: 'get_stone_tools',
+    name: 'Скрафтить каменные инструменты',
+    priority: 72,
+    preconditions: {},
+    targetState: { hasStonePickaxe: true, hasSword: true },
+    isAchieved: (wm) => wm.hasStonePickaxe === true && wm.hasSword === true,
+    parentId: 'get_cobblestone'
+  });
+
+  // ═══════════ ЭТАП 2: ЖЕЛЕЗО ═══════════
+
+  goalManager.addGoal({
+    id: 'get_furnace',
+    name: 'Скрафтить печку',
+    priority: 68,
+    preconditions: {},
+    targetState: { hasFurnace: true },
+    isAchieved: (wm) => wm.hasFurnace === true,
+    parentId: 'get_cobblestone'
+  });
+
+  goalManager.addGoal({
+    id: 'mine_iron',
+    name: 'Добыть железную руду',
+    priority: 65,
+    preconditions: {},
+    targetState: { hasRawIron: true },
+    isAchieved: (wm) => wm.hasRawIron === true,
+    parentId: 'get_stone_tools'
+  });
+
+  goalManager.addGoal({
+    id: 'smelt_iron',
+    name: 'Переплавить железо',
+    priority: 63,
+    preconditions: {},
+    targetState: { hasIronIngots: true },
+    isAchieved: (wm) => wm.hasIronIngots === true,
+    parentId: 'mine_iron'
+  });
+
+  goalManager.addGoal({
+    id: 'get_iron_pickaxe',
+    name: 'Скрафтить железную кирку',
+    priority: 60,
+    preconditions: {},
+    targetState: { hasIronPickaxe: true },
+    isAchieved: (wm) => wm.hasIronPickaxe === true,
+    parentId: 'smelt_iron'
+  });
+
+  // ═══════════ ЭТАП 3: АЛМАЗЫ ═══════════
+
+  goalManager.addGoal({
+    id: 'mine_diamonds',
+    name: 'Добыть алмазы',
+    priority: 55,
+    preconditions: {},
+    targetState: { hasDiamonds: true },
+    isAchieved: (wm) => wm.hasDiamonds === true,
+    parentId: 'get_iron_pickaxe'
+  });
+}
+
+
+
+============================================================
+===== FILE: src/planner/TaskDecomposer.js =====
+============================================================
+
+/**
+ * @file TaskDecomposer.js
+ * @description Автоматическая разбивка сложных задач на подзадачи
+ */
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../llm/MultiAgentLLM.js').MultiAgentLLM} MultiAgentLLM
+ */
+
+/**
+ * @typedef {Object} SubTask
+ * @property {string} id
+ * @property {string} description
+ * @property {string} type
+ * @property {Object} params
+ * @property {string[]} dependencies
+ * @property {'pending' | 'in_progress' | 'completed' | 'failed'} status
+ * @property {number} priority
+ */
+
+/**
+ * @typedef {Object} DecomposedTask
+ * @property {string} id
+ * @property {string} originalGoal
+ * @property {SubTask[]} subtasks
+ * @property {number} estimatedDuration
+ * @property {'pending' | 'in_progress' | 'completed' | 'failed'} status
+ */
+
+/**
+ * Шаблоны декомпозиции для известных задач
+ */
+const TASK_TEMPLATES = Object.freeze({
+  'build_house': {
+    subtasks: [
+      { type: 'gather', params: { item: 'oak_planks', count: 64 } },
+      { type: 'gather', params: { item: 'cobblestone', count: 32 } },
+      { type: 'gather', params: { item: 'glass', count: 8 } },
+      { type: 'find_location', params: { flat: true, size: 10 } },
+      { type: 'build', params: { structure: 'house' } }
+    ]
+  },
+  'mine_diamonds': {
+    subtasks: [
+      { type: 'craft', params: { item: 'iron_pickaxe' } },
+      { type: 'gather', params: { item: 'torch', count: 32 } },
+      { type: 'gather', params: { item: 'food', count: 10 } },
+      { type: 'navigate', params: { y: 12 } },
+      { type: 'mine', params: { target: 'diamond_ore', count: 3 } }
+    ]
+  },
+  'kill_dragon': {
+    subtasks: [
+      { type: 'gather', params: { item: 'ender_pearl', count: 12 } },
+      { type: 'gather', params: { item: 'blaze_powder', count: 6 } },
+      { type: 'craft', params: { item: 'eye_of_ender', count: 12 } },
+      { type: 'find_stronghold', params: {} },
+      { type: 'activate_portal', params: {} },
+      { type: 'destroy_crystals', params: {} },
+      { type: 'kill_ender_dragon', params: {} }
+    ]
+  },
+  'start_farm': {
+    subtasks: [
+      { type: 'gather', params: { item: 'seeds', count: 16 } },
+      { type: 'gather', params: { item: 'hoe' } },
+      { type: 'find_location', params: { nearWater: true } },
+      { type: 'till_soil', params: { area: 9 } },
+      { type: 'plant', params: { crop: 'wheat' } }
+    ]
+  }
+});
+
+export class TaskDecomposer {
+  /**
+   * @param {MultiAgentLLM} llm
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   */
+  constructor(llm, logger = undefined, eventBus = undefined) {
+    this.llm = llm;
+    this.logger = logger;
+    this.eventBus = eventBus;
+
+    /** @type {Map<string, DecomposedTask>} */
+    this._tasks = new Map();
+    this._taskCounter = 0;
+  }
+
+  /**
+   * Декомпозиция задачи
+   * @param {string} goal
+   * @param {Object} [context]
+   * @returns {Promise<DecomposedTask>}
+   */
+  async decompose(goal, context = {}) {
+    const taskId = `task_${++this._taskCounter}_${Date.now()}`;
+    
+    this.logger?.info(`[TaskDecomposer] Decomposing: "${goal}"`);
+    this.eventBus?.emitEvent('decomposer:started', { taskId, goal });
+
+    // Проверяем шаблоны
+    const template = this._matchTemplate(goal);
+    if (template) {
+      const task = this._createFromTemplate(taskId, goal, template);
+      this._tasks.set(taskId, task);
+      return task;
+    }
+
+    // Используем LLM для декомпозиции
+    try {
+      const plan = await this.llm.planTask(goal, context);
+      const task = this._createFromLLMPlan(taskId, goal, plan);
+      this._tasks.set(taskId, task);
+      
+      this.eventBus?.emitEvent('decomposer:completed', { taskId, subtaskCount: task.subtasks.length });
+      return task;
+      
+    } catch (err) {
+      this.logger?.warn('[TaskDecomposer] LLM decomposition failed', { error: err.message });
+      
+      // Fallback — простая задача
+      const task = this._createSimpleTask(taskId, goal);
+      this._tasks.set(taskId, task);
+      return task;
+    }
+  }
+
+  /**
+   * Поиск подходящего шаблона
+   * @param {string} goal
+   * @returns {Object|null}
+   * @private
+   */
+  _matchTemplate(goal) {
+    const normalized = goal.toLowerCase().replace(/\s+/g, '_');
+    
+    for (const [key, template] of Object.entries(TASK_TEMPLATES)) {
+      if (normalized.includes(key) || key.includes(normalized)) {
+        return template;
+      }
+    }
+    
+    // Частичное совпадение
+    if (normalized.includes('build') || normalized.includes('house')) {
+      return TASK_TEMPLATES.build_house;
+    }
+    if (normalized.includes('mine') || normalized.includes('diamond')) {
+      return TASK_TEMPLATES.mine_diamonds;
+    }
+    if (normalized.includes('dragon') || normalized.includes('end')) {
+      return TASK_TEMPLATES.kill_dragon;
+    }
+    if (normalized.includes('farm') || normalized.includes('grow')) {
+      return TASK_TEMPLATES.start_farm;
+    }
+    
+    return null;
+  }
+
+  /**
+   * Создание задачи из шаблона
+   * @param {string} taskId
+   * @param {string} goal
+   * @param {Object} template
+   * @returns {DecomposedTask}
+   * @private
+   */
+  _createFromTemplate(taskId, goal, template) {
+    const subtasks = template.subtasks.map((st, index) => ({
+      id: `${taskId}_sub_${index}`,
+      description: this._describeSubtask(st),
+      type: st.type,
+      params: st.params,
+      dependencies: index > 0 ? [`${taskId}_sub_${index - 1}`] : [],
+      status: 'pending',
+      priority: template.subtasks.length - index
+    }));
+
+    return {
+      id: taskId,
+      originalGoal: goal,
+      subtasks,
+      estimatedDuration: subtasks.length * 60000, // ~1 минута на подзадачу
+      status: 'pending'
+    };
+  }
+
+  /**
+   * Создание задачи из LLM плана
+   * @param {string} taskId
+   * @param {string} goal
+   * @param {Object} plan
+   * @returns {DecomposedTask}
+   * @private
+   */
+  _createFromLLMPlan(taskId, goal, plan) {
+    const steps = plan.steps || [];
+    
+    const subtasks = steps.map((step, index) => ({
+      id: `${taskId}_sub_${index}`,
+      description: step.description || step.action || `Step ${index + 1}`,
+      type: step.action || 'generic',
+      params: step.params || {},
+      dependencies: index > 0 ? [`${taskId}_sub_${index - 1}`] : [],
+      status: 'pending',
+      priority: steps.length - index
+    }));
+
+    return {
+      id: taskId,
+      originalGoal: goal,
+      subtasks,
+      estimatedDuration: subtasks.length * 60000,
+      status: 'pending'
+    };
+  }
+
+  /**
+   * Создание простой задачи (fallback)
+   * @param {string} taskId
+   * @param {string} goal
+   * @returns {DecomposedTask}
+   * @private
+   */
+  _createSimpleTask(taskId, goal) {
+    return {
+      id: taskId,
+      originalGoal: goal,
+      subtasks: [{
+        id: `${taskId}_sub_0`,
+        description: goal,
+        type: 'generic',
+        params: {},
+        dependencies: [],
+        status: 'pending',
+        priority: 1
+      }],
+      estimatedDuration: 60000,
+      status: 'pending'
+    };
+  }
+
+  /**
+   * Описание подзадачи
+   * @param {Object} subtask
+   * @returns {string}
+   * @private
+   */
+  _describeSubtask(subtask) {
+    const { type, params } = subtask;
+    
+    switch (type) {
+      case 'gather':
+        return `Собрать ${params.count || 1}x ${params.item}`;
+      case 'craft':
+        return `Скрафтить ${params.item}`;
+      case 'mine':
+        return `Добыть ${params.count || 1}x ${params.target}`;
+      case 'build':
+        return `Построить ${params.structure}`;
+      case 'navigate':
+        return `Перейти на Y=${params.y}`;
+      case 'find_location':
+        return `Найти подходящее место`;
+      case 'plant':
+        return `Посадить ${params.crop}`;
+      case 'till_soil':
+        return `Вспахать землю (${params.area} блоков)`;
+      case 'find_stronghold':
+        return `Найти крепость`;
+      case 'activate_portal':
+        return `Активировать портал`;
+      case 'destroy_crystals':
+        return `Уничтожить кристаллы`;
+      case 'kill_ender_dragon':
+        return `Убить Эндер-дракона`;
+      default:
+        return type;
+    }
+  }
+
+  /**
+   * Получение следующей подзадачи для выполнения
+   * @param {string} taskId
+   * @returns {SubTask|null}
+   */
+  getNextSubtask(taskId) {
+    const task = this._tasks.get(taskId);
+    if (!task) return null;
+
+    // Ищем первую pending подзадачу без незавершённых зависимостей
+    for (const subtask of task.subtasks) {
+      if (subtask.status !== 'pending') continue;
+      
+      const depsCompleted = subtask.dependencies.every(depId => {
+        const dep = task.subtasks.find(st => st.id === depId);
+        return dep && dep.status === 'completed';
+      });
+      
+      if (depsCompleted) {
+        return subtask;
+      }
+    }
+    
+    return null;
+  }
+
+  /**
+   * Отметка подзадачи как выполненной
+   * @param {string} taskId
+   * @param {string} subtaskId
+   * @param {boolean} [success=true]
+   */
+  completeSubtask(taskId, subtaskId, success = true) {
+    const task = this._tasks.get(taskId);
+    if (!task) return;
+
+    const subtask = task.subtasks.find(st => st.id === subtaskId);
+    if (subtask) {
+      subtask.status = success ? 'completed' : 'failed';
+      
+      // Проверяем, завершена ли вся задача
+      const allCompleted = task.subtasks.every(st => st.status === 'completed');
+      const anyFailed = task.subtasks.some(st => st.status === 'failed');
+      
+      if (allCompleted) {
+        task.status = 'completed';
+        this.eventBus?.emitEvent('decomposer:task_completed', { taskId });
+      } else if (anyFailed) {
+        task.status = 'failed';
+        this.eventBus?.emitEvent('decomposer:task_failed', { taskId });
+      }
+    }
+  }
+
+  /**
+   * Получение задачи по ID
+   * @param {string} taskId
+   * @returns {DecomposedTask|null}
+   */
+  getTask(taskId) {
+    return this._tasks.get(taskId) || null;
+  }
+
+  /**
+   * Статистика
+   * @returns {Object}
+   */
+  getStats() {
+    const tasks = Array.from(this._tasks.values());
+    return {
+      totalTasks: tasks.length,
+      completedTasks: tasks.filter(t => t.status === 'completed').length,
+      failedTasks: tasks.filter(t => t.status === 'failed').length,
+      pendingTasks: tasks.filter(t => t.status === 'pending').length
+    };
+  }
+}
+
+
+============================================================
+===== FILE: src/planner/TaskQueue.js =====
+============================================================
+
+/**
+ * @file TaskQueue.js
+ * @description Очередь задач с приоритетом для выполнения агентом
+ */
+
+/**
+ * @typedef {Object} Task
+ * @property {string} id
+ * @property {string} type
+ * @property {number} priority
+ * @property {Record<string, any>} [data]
+ */
+
+export class TaskQueue {
+  constructor() {
+    /** @type {Task[]} */
+    this.tasks = [];
+  }
+
+  /**
+   * Добавляет задачу с сортировкой по приоритету (наивысший приоритет первым)
+   * @param {Task} task 
+   */
+  enqueue(task) {
+    this.tasks.push(task);
+    this.tasks.sort((a, b) => b.priority - a.priority);
+  }
+
+  /**
+   * Извлекает верхнюю задачу
+   * @returns {Task | undefined}
+   */
+  dequeue() {
+    return this.tasks.shift();
+  }
+
+  /**
+   * Просматривает верхнюю задачу
+   * @returns {Task | undefined}
+   */
+  peek() {
+    return this.tasks[0];
+  }
+
+  /**
+   * Очищает очередь
+   */
+  clear() {
+    this.tasks = [];
+  }
+
+  /**
+   * @returns {number}
+   */
+  size() {
+    return this.tasks.length;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/planner/WorldStateMapper.js =====
+============================================================
+
+/**
+ * @file WorldStateMapper.js
+ * @description Маппер WorldModel → плоское GOAP-состояние (Record<string, any>)
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ */
+
+export class WorldStateMapper {
+  /**
+   * @param {Bot} bot 
+   */
+  constructor(bot) {
+    this.bot = bot;
+  }
+
+  /**
+   * Генерация плоского GOAP-состояния из текущего инвентаря и окружения бота
+   * @returns {Record<string, any>}
+   */
+  getState() {
+    if (!this.bot) return {};
+
+    const inv = this.bot.inventory.items();
+    const has = (/** @type {string} */ name) => inv.some(i => i.name.includes(name));
+    const count = (/** @type {string} */ name) => inv.filter(i => i.name.includes(name)).reduce((a, i) => a + i.count, 0);
+
+    return {
+      // Ресурсы
+      hasLogs: has('_log') || has('_wood'),
+      hasPlanks: has('planks'),
+      hasSticks: has('stick'),
+      hasCobblestone: has('cobblestone') || has('stone'),
+      hasRawIron: has('raw_iron'),
+      hasIronIngots: has('iron_ingot'),
+      hasDiamonds: has('diamond'),
+      hasCoal: has('coal'),
+      hasFood: has('bread') || has('cooked_') || has('apple') || has('carrot') || has('potato'),
+      hasObsidian: count('obsidian') >= 10,
+      hasBlazeRods: has('blaze_rod'),
+      hasEnderPearls: has('ender_pearl'),
+      hasEnderEyes: has('ender_eye'),
+
+      // Инструменты
+      hasPickaxe: has('_pickaxe'),
+      hasStonePickaxe: has('stone_pickaxe') || has('iron_pickaxe') || has('diamond_pickaxe') || has('netherite_pickaxe'),
+      hasIronPickaxe: has('iron_pickaxe') || has('diamond_pickaxe') || has('netherite_pickaxe'),
+      hasDiamondPickaxe: has('diamond_pickaxe') || has('netherite_pickaxe'),
+      hasSword: has('_sword'),
+      hasAxe: has('_axe'),
+
+      // Прочее
+      hasCraftingTable: has('crafting_table'),
+      hasFurnace: has('furnace'),
+      hasArmor: this._hasAnyArmor(),
+      hasBed: has('_bed'),
+      hasBucket: has('bucket'),
+
+      // Здоровье
+      isWellFed: this.bot.food >= 18,
+      isHealthy: this.bot.health >= 16,
+      isAlive: this.bot.health > 0,
+
+      // Среда
+      areaCleared: !Object.values(this.bot.entities).some((/** @type {any} */ e) =>
+        e && e.type === 'hostile' && e.position &&
+        this.bot.entity.position.distanceTo(e.position) <= 16
+      )
+    };
+  }
+
+  /**
+   * @private
+   * @returns {boolean}
+   */
+  _hasAnyArmor() {
+    if (!this.bot) return false;
+    const slots = this.bot.inventory.slots;
+    return !!(slots[5] || slots[6] || slots[7] || slots[8]);
+  }
+}
+
+
+
+============================================================
+===== FILE: src/skills/SkillAdapter.js =====
+============================================================
+
+/**
+ * @file SkillAdapter.js
+ * @description Адаптер для оборачивания подсистем и движков агента в единый интерфейс Skill
+ */
+
+/**
+ * @typedef {Object} Skill
+ * @property {string} name
+ * @property {(worldModel: any) => boolean} canExecute
+ * @property {(params?: any) => Promise<any>} execute
+ * @property {(worldModel: any) => number} getCost
+ * @property {() => Record<string, any>} getEffects
+ * @property {() => Record<string, any>} getPreconditions
+ */
+
+export class SkillAdapter {
+  /**
+   * @param {{
+   *   name: string,
+   *   canExecute?: (worldModel: any) => boolean,
+   *   execute: (params?: any) => Promise<any>,
+   *   getCost?: (worldModel: any) => number,
+   *   preconditions?: Record<string, any>,
+   *   effects?: Record<string, any>
+   * }} options
+   * @returns {Skill}
+   */
+  static createSkill(options) {
+    return {
+      name: options.name,
+      canExecute: options.canExecute || (() => true),
+      execute: options.execute,
+      getCost: options.getCost || (() => 1),
+      getEffects: () => options.effects || {},
+      getPreconditions: () => options.preconditions || {}
+    };
+  }
+}
+
+
+
+============================================================
+===== FILE: src/skills/SkillFactory.js =====
+============================================================
+
+/**
+ * @file SkillFactory.js
+ * @description Фабрика реальных Skill-обёрток для всех движков агента
+ * Каждый Skill имеет: preconditions, effects, cost, canExecute, execute
+ */
+
+import { SkillAdapter } from './SkillAdapter.js';
+
+/**
+ * @param {{ 
+ *   combatEngine?: any, lumberjackEngine?: any, miningEngine?: any,
+ *   husbandryEngine?: any, craftingEngine?: any, farmingService?: any,
+ *   explorationEngine?: any, buildingEngine?: any, bot?: any,
+ *   armorManager?: any, survivalManager?: any
+ * }} engines 
+ * @param {import('./SkillRegistry.js').SkillRegistry} registry 
+ */
+export function registerAllSkills(engines, registry) {
+  const { bot } = engines;
+
+  // ─── СБОР ДЕРЕВА ────────────────────────────────────────
+  if (engines.lumberjackEngine) {
+    registry.register(SkillAdapter.createSkill({
+      name: 'chop_tree',
+      preconditions: {},
+      effects: { hasLogs: true },
+      getCost: () => 3,
+      canExecute: () => !!bot,
+      execute: async () => {
+        const logBlock = bot.findBlock({
+          matching: (/** @type {any} */ b) => b.name.includes('_log'),
+          maxDistance: 32
+        });
+        if (!logBlock) throw new Error('No trees nearby');
+        await engines.lumberjackEngine.chopTree(logBlock);
+      }
+    }));
+  }
+
+  // ─── КРАФТ ДОСОК ────────────────────────────────────────
+  if (engines.craftingEngine) {
+    registry.register(SkillAdapter.createSkill({
+      name: 'craft_planks',
+      preconditions: { hasLogs: true },
+      effects: { hasPlanks: true },
+      getCost: () => 1,
+      canExecute: (wm) => {
+        if (!bot) return false;
+        return bot.inventory.items().some((/** @type {any} */ i) => i.name.includes('_log'));
+      },
+      execute: async () => {
+        await engines.craftingEngine.craftWithTable('oak_planks', 4);
+      }
+    }));
+
+    // ─── КРАФТ ПАЛОК ────────────────────────────────────
+    registry.register(SkillAdapter.createSkill({
+      name: 'craft_sticks',
+      preconditions: { hasPlanks: true },
+      effects: { hasSticks: true },
+      getCost: () => 1,
+      canExecute: () => !!bot && bot.inventory.items().some((/** @type {any} */ i) => i.name.includes('planks')),
+      execute: async () => {
+        await engines.craftingEngine.craftWithTable('stick', 4);
+      }
+    }));
+
+    // ─── КРАФТ ДЕРЕВЯННОЙ КИРКИ ─────────────────────────
+    registry.register(SkillAdapter.createSkill({
+      name: 'craft_wooden_pickaxe',
+      preconditions: { hasPlanks: true, hasSticks: true },
+      effects: { hasPickaxe: true },
+      getCost: () => 2,
+      canExecute: () => !!bot,
+      execute: async () => {
+        await engines.craftingEngine.craftWithTable('wooden_pickaxe', 1);
+      }
+    }));
+
+    // ─── КРАФТ КАМЕННОЙ КИРКИ ───────────────────────────
+    registry.register(SkillAdapter.createSkill({
+      name: 'craft_stone_pickaxe',
+      preconditions: { hasCobblestone: true, hasSticks: true },
+      effects: { hasStonePickaxe: true },
+      getCost: () => 2,
+      canExecute: () => !!bot && bot.inventory.items().some((/** @type {any} */ i) => i.name === 'cobblestone'),
+      execute: async () => {
+        await engines.craftingEngine.craftWithTable('stone_pickaxe', 1);
+      }
+    }));
+
+    // ─── КРАФТ ЖЕЛЕЗНОЙ КИРКИ ───────────────────────────
+    registry.register(SkillAdapter.createSkill({
+      name: 'craft_iron_pickaxe',
+      preconditions: { hasIronIngots: true, hasSticks: true },
+      effects: { hasIronPickaxe: true },
+      getCost: () => 3,
+      canExecute: () => !!bot && bot.inventory.items().some((/** @type {any} */ i) => i.name === 'iron_ingot'),
+      execute: async () => {
+        await engines.craftingEngine.craftWithTable('iron_pickaxe', 1);
+      }
+    }));
+
+    // ─── КРАФТ ВЕРСТАКА ─────────────────────────────────
+    registry.register(SkillAdapter.createSkill({
+      name: 'craft_crafting_table',
+      preconditions: { hasPlanks: true },
+      effects: { hasCraftingTable: true },
+      getCost: () => 1,
+      canExecute: () => !!bot,
+      execute: async () => {
+        await engines.craftingEngine.craftWithTable('crafting_table', 1);
+      }
+    }));
+
+    // ─── КРАФТ ПЕЧКИ ────────────────────────────────────
+    registry.register(SkillAdapter.createSkill({
+      name: 'craft_furnace',
+      preconditions: { hasCobblestone: true },
+      effects: { hasFurnace: true },
+      getCost: () => 2,
+      canExecute: () => !!bot && bot.inventory.count(/** @type {any} */ (bot.registry?.itemsByName?.cobblestone?.id), null) >= 8,
+      execute: async () => {
+        await engines.craftingEngine.craftWithTable('furnace', 1);
+      }
+    }));
+
+    // ─── КРАФТ МЕЧА ─────────────────────────────────────
+    registry.register(SkillAdapter.createSkill({
+      name: 'craft_stone_sword',
+      preconditions: { hasCobblestone: true, hasSticks: true },
+      effects: { hasSword: true },
+      getCost: () => 2,
+      canExecute: () => !!bot,
+      execute: async () => {
+        await engines.craftingEngine.craftWithTable('stone_sword', 1);
+      }
+    }));
+
+    // ─── ПЛАВКА ЖЕЛЕЗА ──────────────────────────────────
+    registry.register(SkillAdapter.createSkill({
+      name: 'smelt_iron',
+      preconditions: { hasRawIron: true, hasFurnace: true },
+      effects: { hasIronIngots: true },
+      getCost: () => 5,
+      canExecute: () => !!bot && bot.inventory.items().some((/** @type {any} */ i) => i.name === 'raw_iron'),
+      execute: async () => {
+        const rawCount = bot.inventory.items()
+          .filter((/** @type {any} */ i) => i.name === 'raw_iron')
+          .reduce((/** @type {number} */ a, /** @type {any} */ i) => a + i.count, 0);
+        await engines.craftingEngine.smeltItem('raw_iron', Math.min(rawCount, 16));
+      }
+    }));
+  }
+
+  // ─── ДОБЫЧА КАМНЯ ───────────────────────────────────────
+  if (engines.miningEngine) {
+    registry.register(SkillAdapter.createSkill({
+      name: 'mine_stone',
+      preconditions: { hasPickaxe: true },
+      effects: { hasCobblestone: true },
+      getCost: () => 3,
+      canExecute: () => !!bot,
+      execute: async () => {
+        const stone = bot.findBlock({
+          matching: (/** @type {any} */ b) => b.name === 'stone' || b.name === 'cobblestone',
+          maxDistance: 16
+        });
+        if (!stone) throw new Error('No stone nearby');
+        await engines.miningEngine.digVein(stone);
+      }
+    }));
+
+    // ─── ДОБЫЧА ЖЕЛЕЗНОЙ РУДЫ ───────────────────────────
+    registry.register(SkillAdapter.createSkill({
+      name: 'mine_iron',
+      preconditions: { hasStonePickaxe: true },
+      effects: { hasRawIron: true },
+      getCost: () => 6,
+      canExecute: () => !!bot,
+      execute: async () => {
+        const iron = bot.findBlock({
+          matching: (/** @type {any} */ b) => b.name === 'iron_ore' || b.name === 'deepslate_iron_ore',
+          maxDistance: 64
+        });
+        if (!iron) throw new Error('No iron ore nearby');
+        await engines.miningEngine.digVein(iron);
+      }
+    }));
+
+    // ─── ДОБЫЧА АЛМАЗОВ ─────────────────────────────────
+    registry.register(SkillAdapter.createSkill({
+      name: 'mine_diamonds',
+      preconditions: { hasIronPickaxe: true },
+      effects: { hasDiamonds: true },
+      getCost: () => 10,
+      canExecute: () => !!bot,
+      execute: async () => {
+        const diamond = bot.findBlock({
+          matching: (/** @type {any} */ b) => b.name === 'diamond_ore' || b.name === 'deepslate_diamond_ore',
+          maxDistance: 64
+        });
+        if (!diamond) throw new Error('No diamond ore nearby');
+        await engines.miningEngine.digVein(diamond);
+      }
+    }));
+  }
+
+  // ─── ЭКИПИРОВКА БРОНИ ──────────────────────────────────
+  if (engines.armorManager) {
+    registry.register(SkillAdapter.createSkill({
+      name: 'equip_best_armor',
+      preconditions: {},
+      effects: { hasArmor: true },
+      getCost: () => 1,
+      canExecute: () => !!bot && engines.armorManager.hasBetterArmorAvailable(),
+      execute: async () => {
+        await engines.armorManager.equipBestArmor();
+      }
+    }));
+  }
+
+  // ─── ЕДА ──────────────────────────────────────────────
+  if (engines.survivalManager) {
+    registry.register(SkillAdapter.createSkill({
+      name: 'eat_food',
+      preconditions: {},
+      effects: { isWellFed: true },
+      getCost: () => 1,
+      canExecute: () => !!bot && bot.food < 18,
+      execute: async () => {
+        await engines.survivalManager.checkAndEat();
+      }
+    }));
+  }
+
+  // ─── ФЕРМЕРСТВО ───────────────────────────────────────
+  if (engines.farmingService) {
+    registry.register(SkillAdapter.createSkill({
+      name: 'farm_crops',
+      preconditions: {},
+      effects: { hasFood: true },
+      getCost: () => 4,
+      canExecute: () => !!bot,
+      execute: async () => {
+        await engines.farmingService.harvestAndReplant();
+      }
+    }));
+  }
+
+  // ─── БОЙ ──────────────────────────────────────────────
+  if (engines.combatEngine) {
+    registry.register(SkillAdapter.createSkill({
+      name: 'fight_nearby_hostile',
+      preconditions: { hasSword: true },
+      effects: { areaCleared: true },
+      getCost: () => 5,
+      canExecute: () => {
+        if (!bot) return false;
+        return Object.values(bot.entities).some((/** @type {any} */ e) =>
+          e && e.type === 'hostile' && e.position &&
+          bot.entity.position.distanceTo(e.position) <= 16
+        );
+      },
+      execute: async () => {
+        const hostile = Object.values(bot.entities).find((/** @type {any} */ e) =>
+          e && e.type === 'hostile' && e.position &&
+          bot.entity.position.distanceTo(e.position) <= 16
+        );
+        if (hostile) {
+          await engines.combatEngine.attack(hostile);
+        }
+      }
+    }));
+  }
+}
+
+
+
+============================================================
+===== FILE: src/skills/SkillRegistry.js =====
+============================================================
+
+/**
+ * @file SkillRegistry.js
+ * @description Централизованный реестр всех навыков агента для GOAP-планировщика
+ */
+
+/**
+ * @typedef {import('./SkillAdapter.js').Skill} Skill
+ */
+
+export class SkillRegistry {
+  constructor() {
+    /** @type {Map<string, Skill>} */
+    this.skills = new Map();
+  }
+
+  /**
+   * Регистрация навыка
+   * @param {Skill} skill 
+   */
+  register(skill) {
+    if (!skill || !skill.name) {
+      throw new Error('SkillRegistry: Invalid skill object');
+    }
+    this.skills.set(skill.name, skill);
+  }
+
+  /**
+   * Извлечение навыка по имени
+   * @param {string} name 
+   * @returns {Skill | undefined}
+   */
+  get(name) {
+    return this.skills.get(name);
+  }
+
+  /**
+   * Получение всех зарегистрированных навыков
+   * @returns {Skill[]}
+   */
+  getAll() {
+    return Array.from(this.skills.values());
+  }
+
+  /**
+   * Фильтрация доступных для выполнения навыков
+   * @param {any} worldModel 
+   * @returns {Skill[]}
+   */
+  getExecutableSkills(worldModel) {
+    return this.getAll().filter(skill => skill.canExecute(worldModel));
+  }
+}
+
+
+
+================================================================================
+END OF GROUP - Total characters: 83,945
+Estimated tokens: ~20,986
+================================================================================

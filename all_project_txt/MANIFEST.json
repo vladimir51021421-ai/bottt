@@ -1,0 +1,86 @@
+{
+  "generated_at": "2026-08-03T16:57:33.891247",
+  "total_files": 11,
+  "total_source_files": 200,
+  "total_size_kb": 949.0,
+  "estimated_total_tokens": 214500,
+  "files": [
+    {
+      "name": "01_core_config_part1.txt",
+      "size_kb": 80.9,
+      "chars": 74377,
+      "tokens": 18594,
+      "files_count": 15
+    },
+    {
+      "name": "02_agent_planning_part1.txt",
+      "size_kb": 93.8,
+      "chars": 83945,
+      "tokens": 20986,
+      "files_count": 18
+    },
+    {
+      "name": "03_features_engines_part1.txt",
+      "size_kb": 71.9,
+      "chars": 65381,
+      "tokens": 16345,
+      "files_count": 14
+    },
+    {
+      "name": "04_social_learning_part1.txt",
+      "size_kb": 36.8,
+      "chars": 32167,
+      "tokens": 8041,
+      "files_count": 6
+    },
+    {
+      "name": "05_security_monitoring_part1.txt",
+      "size_kb": 57.7,
+      "chars": 53029,
+      "tokens": 13257,
+      "files_count": 8
+    },
+    {
+      "name": "06_economy_raids_multibot_part1.txt",
+      "size_kb": 86.9,
+      "chars": 79595,
+      "tokens": 19898,
+      "files_count": 9
+    },
+    {
+      "name": "07_dashboard_ui_part1.txt",
+      "size_kb": 60.9,
+      "chars": 58613,
+      "tokens": 14653,
+      "files_count": 5
+    },
+    {
+      "name": "08_bot_modules_part1.txt",
+      "size_kb": 25.1,
+      "chars": 22074,
+      "tokens": 5518,
+      "files_count": 4
+    },
+    {
+      "name": "09_tests_part1.txt",
+      "size_kb": 81.0,
+      "chars": 74438,
+      "tokens": 18609,
+      "files_count": 35
+    },
+    {
+      "name": "10_root_docs_part1.txt",
+      "size_kb": 210.4,
+      "chars": 184968,
+      "tokens": 46242,
+      "files_count": 52
+    },
+    {
+      "name": "10_root_docs_part2.txt",
+      "size_kb": 143.6,
+      "chars": 129431,
+      "tokens": 32357,
+      "files_count": 34
+    }
+  ]
+}

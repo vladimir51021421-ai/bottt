@@ -1,0 +1,2701 @@
+================================================================================
+DIGITAL FARMER PROJECT - GROUP
+Generated: 2026-08-03T16:57:33.814672
+Files in this group: 15
+================================================================================
+
+📁 FILE TREE:
+----------------------------------------
+  src/config/ConfigHotReloader.js
+  src/config/ConfigLoader.js
+  src/config/ConfigValidator.js
+  src/config/OptimizedConfig.js
+  src/config/constants.js
+  src/core/AutoUpdater.js
+  src/core/BackupManager.js
+  src/core/Bootstrap.js
+  src/core/BotCore.js
+  src/core/DependencyContainer.js
+  src/core/EventBus.js
+  src/core/HealthMonitor.js
+  src/core/Lifecycle.js
+  src/core/ServiceRegistry.js
+  src/core/ShutdownManager.js
+
+================================================================================
+📄 FILE CONTENTS:
+================================================================================
+
+
+============================================================
+===== FILE: src/config/ConfigHotReloader.js =====
+============================================================
+
+import { EventEmitter } from 'events';
+import fs from 'fs';
+import path from 'path';
+
+/**
+ * @file ConfigHotReloader.js
+ * @description Hot-reload конфигурации без перезапуска бота
+ * Мониторит файлы конфигурации и автоматически перечитывает их при изменениях
+ */
+
+export class ConfigHotReloader extends EventEmitter {
+  /**
+   * @param {Object} options
+   * @param {string[]} options.files - Массив путей к файлам для мониторинга
+   * @param {Function} options.onReload - Callback при успешной перезагрузке
+   * @param {Function} options.onError - Callback при ошибке
+   */
+  constructor(options = {}) {
+    super();
+    this.files = options.files || [];
+    this.onReload = options.onReload || (() => {});
+    this.onError = options.onError || (() => {});
+    this.watchers = new Map();
+    this.configCache = new Map();
+    this.debounceTimers = new Map();
+    this.enabled = true;
+  }
+
+  /**
+   * Запуск мониторинга файлов конфигурации
+   */
+  start() {
+    if (!this.enabled) return;
+    
+    for (const filePath of this.files) {
+      this.watchFile(filePath);
+    }
+    
+    console.log('[ConfigHotReloader] Started watching', this.files.length, 'files');
+    this.emit('started', { files: this.files });
+  }
+
+  /**
+   * Остановка мониторинга
+   */
+  stop() {
+    for (const [filePath, watcher] of this.watchers.entries()) {
+      try {
+        watcher.close();
+      } catch (err) {
+        // Ignore close errors
+      }
+    }
+    this.watchers.clear();
+    
+    for (const timer of Object.values(this.debounceTimers)) {
+      clearTimeout(timer);
+    }
+    this.debounceTimers.clear();
+    
+    console.log('[ConfigHotReloader] Stopped watching');
+    this.emit('stopped');
+  }
+
+  /**
+   * Настройка_watchera для файла
+   * @param {string} filePath
+   * @private
+   */
+  watchFile(filePath) {
+    const absolutePath = path.resolve(filePath);
+    
+    if (!fs.existsSync(absolutePath)) {
+      console.warn('[ConfigHotReloader] File does not exist:', absolutePath);
+      return;
+    }
+
+    // Читаем начальное состояние
+    this.loadConfig(absolutePath);
+
+    try {
+      const watcher = fs.watch(absolutePath, (eventType) => {
+        if (eventType === 'change') {
+          this.debouncedReload(absolutePath);
+        }
+      });
+
+      this.watchers.set(absolutePath, watcher);
+    } catch (err) {
+      console.error('[ConfigHotReloader] Failed to watch file:', absolutePath, err.message);
+      this.onError(err, filePath);
+      this.emit('error', { error: err, file: filePath });
+    }
+  }
+
+  /**
+   * Debounced перезагрузка конфига
+   * @param {string} filePath
+   * @private
+   */
+  debouncedReload(filePath) {
+    if (this.debounceTimers.has(filePath)) {
+      clearTimeout(this.debounceTimers.get(filePath));
+    }
+
+    const timer = setTimeout(() => {
+      this.loadConfig(filePath);
+      this.debounceTimers.delete(filePath);
+    }, 500); // 500ms debounce
+
+    this.debounceTimers.set(filePath, timer);
+  }
+
+  /**
+   * Загрузка конфигурации из файла
+   * @param {string} filePath
+   * @returns {Object|null}
+   */
+  loadConfig(filePath) {
+    try {
+      const content = fs.readFileSync(filePath, 'utf8');
+      let config;
+
+      if (filePath.endsWith('.json')) {
+        config = JSON.parse(content);
+      } else if (filePath.endsWith('.js')) {
+        // Для JS файлов требуется dynamic import (осторожно с безопасностью)
+        delete require.cache[require.resolve(filePath)];
+        config = require(filePath);
+      } else {
+        console.warn('[ConfigHotReloader] Unknown config format:', filePath);
+        return null;
+      }
+
+      const oldConfig = this.configCache.get(filePath);
+      this.configCache.set(filePath, config);
+
+      console.log('[ConfigHotReloader] Reloaded config:', filePath);
+      
+      this.emit('reloaded', {
+        file: filePath,
+        oldConfig,
+        newConfig: config,
+        timestamp: Date.now()
+      });
+
+      this.onReload(filePath, config, oldConfig);
+
+      return config;
+    } catch (err) {
+      console.error('[ConfigHotReloader] Failed to load config:', filePath, err.message);
+      this.onError(err, filePath);
+      this.emit('error', { error: err, file: filePath });
+      return null;
+    }
+  }
+
+  /**
+   * Получить закэшированную конфигурацию
+   * @param {string} filePath
+   * @returns {Object|undefined}
+   */
+  getConfig(filePath) {
+    return this.configCache.get(path.resolve(filePath));
+  }
+
+  /**
+   * Получить все закэшированные конфигурации
+   * @returns {Map<string, Object>}
+   */
+  getAllConfigs() {
+    return new Map(this.configCache);
+  }
+
+  /**
+   * Добавить файл для мониторинга на лету
+   * @param {string} filePath
+   */
+  addFile(filePath) {
+    if (!this.files.includes(filePath)) {
+      this.files.push(filePath);
+      this.watchFile(filePath);
+    }
+  }
+
+  /**
+   * Удалить файл из мониторинга
+   * @param {string} filePath
+   */
+  removeFile(filePath) {
+    const absolutePath = path.resolve(filePath);
+    const index = this.files.indexOf(absolutePath);
+    if (index !== -1) {
+      this.files.splice(index, 1);
+    }
+
+    const watcher = this.watchers.get(absolutePath);
+    if (watcher) {
+      watcher.close();
+      this.watchers.delete(absolutePath);
+    }
+
+    this.configCache.delete(absolutePath);
+  }
+}
+
+export default ConfigHotReloader;
+
+
+
+============================================================
+===== FILE: src/config/ConfigLoader.js =====
+============================================================
+
+/**
+ * @file ConfigLoader.js
+ * @description Загрузчик конфигурации с Deep Merge и Joi-валидацией
+ * Гарантирует, что секции конфигурации не теряются при слиянии
+ */
+
+import fs from 'fs';
+import path from 'path';
+import dotenv from 'dotenv';
+import { ConfigValidator } from './ConfigValidator.js';
+
+dotenv.config();
+
+/**
+ * Глубокое слияние объектов (Deep Merge)
+ * @param {Object} target
+ * @param {Object} source
+ * @returns {Object}
+ */
+function deepMerge(target, source) {
+  const result = { ...target };
+  
+  for (const key of Object.keys(source)) {
+    const sourceValue = source[key];
+    const targetValue = result[key];
+    
+    if (sourceValue !== null && typeof sourceValue === 'object' && !Array.isArray(sourceValue)) {
+      if (targetValue !== null && typeof targetValue === 'object' && !Array.isArray(targetValue)) {
+        result[key] = deepMerge(targetValue, sourceValue);
+      } else {
+        result[key] = { ...sourceValue };
+      }
+    } else if (sourceValue !== undefined) {
+      result[key] = sourceValue;
+    }
+  }
+  
+  return result;
+}
+
+/**
+ * Конфигурация по умолчанию
+ */
+const DEFAULT_CONFIG = Object.freeze({
+  bot: {
+    username: 'DigitalFarmer',
+    host: 'localhost',
+    port: 25565,
+    auth: 'offline',
+    version: false
+  },
+  logger: {
+    level: 'info',
+    saveToFile: true
+  },
+  memory: {
+    dataPath: './data',
+    autoSave: true,
+    saveInterval: 60000
+  },
+  farming: {
+    searchRadius: 32,
+    maxCropsPerBatch: 20
+  },
+  humanity: {
+    enabled: true,
+    minDelayMs: 50,
+    maxDelayMs: 300,
+    randomDelayMin: 100,
+    randomDelayMax: 500,
+    lookAroundChance: 0.1
+  },
+  survival: {
+    foodThreshold: 14,
+    sleepAtNight: true,
+    activeAtNight: false
+  },
+  combat: {
+    allowPvP: false,
+    autoFlee: true,
+    fleeHealthThreshold: 6
+  },
+  dashboard: {
+    enabled: true,
+    port: 3001
+  },
+  llm: {
+    provider: 'lmstudio',
+    timeoutMs: 30000,
+    maxTokens: 500,
+    temperature: 0.7
+  },
+  health: {
+    maxInactivityMs: 120000,
+    checkIntervalMs: 10000,
+    idleThresholdMs: 60000
+  },
+  security: {
+    denyByDefault: true,
+    commandCooldownMs: 3000,
+    maxCommandsPerMinute: 20
+  }
+});
+
+export class ConfigLoader {
+  /**
+   * @param {string} [configPath]
+   */
+  constructor(configPath = './config/settings.json') {
+    this.configPath = path.resolve(process.cwd(), configPath);
+    this.validator = new ConfigValidator();
+    /** @type {any} */
+    this.config = null;
+  }
+
+  /**
+   * Загружает конфигурацию из файла и переменных окружения
+   * @returns {Record<string, any>}
+   */
+  load() {
+    // 1. Загружаем файл конфигурации
+    const fileConfig = this._loadFileConfig();
+    
+    // 2. Загружаем env-конфигурацию
+    const envConfig = this._loadEnvConfig();
+    
+    // 3. Deep Merge: DEFAULT <- FILE <- ENV
+    let merged = deepMerge(DEFAULT_CONFIG, fileConfig);
+    merged = deepMerge(merged, envConfig);
+    
+    // 4. Валидация
+    this.config = this.validator.validate(merged);
+    
+    return this.config;
+  }
+
+  /**
+   * Загрузка из файла
+   * @returns {Record<string, any>}
+   * @private
+   */
+  _loadFileConfig() {
+    if (!fs.existsSync(this.configPath)) {
+      return {};
+    }
+
+    try {
+      const rawData = fs.readFileSync(this.configPath, 'utf8');
+      return JSON.parse(rawData);
+    } catch (err) {
+      console.warn(`[ConfigLoader] Failed to parse config file: ${err.message}`);
+      return {};
+    }
+  }
+
+  /**
+   * Загрузка из переменных окружения
+   * @returns {Record<string, any>}
+   * @private
+   */
+  _loadEnvConfig() {
+    const env = {};
+
+    // Bot settings
+    if (process.env.BOT_USERNAME || process.env.BOT_HOST || process.env.BOT_PORT) {
+      env.bot = {};
+      if (process.env.BOT_USERNAME) env.bot.username = process.env.BOT_USERNAME;
+      if (process.env.BOT_HOST) env.bot.host = process.env.BOT_HOST;
+      if (process.env.BOT_PORT) env.bot.port = parseInt(process.env.BOT_PORT, 10);
+      if (process.env.BOT_AUTH) env.bot.auth = process.env.BOT_AUTH;
+      if (process.env.BOT_VERSION) env.bot.version = process.env.BOT_VERSION;
+    }
+
+    // Logger settings
+    if (process.env.LOG_LEVEL) {
+      env.logger = { level: process.env.LOG_LEVEL };
+    }
+
+    // Dashboard settings
+    if (process.env.DASHBOARD_PORT) {
+      env.dashboard = { port: parseInt(process.env.DASHBOARD_PORT, 10) };
+    }
+
+    // LLM settings
+    if (process.env.LM_STUDIO_URL || process.env.OPENAI_API_KEY) {
+      env.llm = {};
+      if (process.env.LM_STUDIO_URL) env.llm.baseUrl = process.env.LM_STUDIO_URL;
+      if (process.env.LLM_PROVIDER) env.llm.provider = process.env.LLM_PROVIDER;
+    }
+
+    // Security settings
+    if (process.env.BOT_MASTER_USER) {
+      env.security = { masterUser: process.env.BOT_MASTER_USER };
+    }
+
+    return env;
+  }
+
+  /**
+   * Получает всю загруженную конфигурацию
+   * @returns {Record<string, any>}
+   */
+  getAll() {
+    if (!this.config) {
+      return this.load();
+    }
+    return this.config;
+  }
+
+  /**
+   * Получает секцию конфигурации
+   * @param {string} section
+   * @returns {Record<string, any> | undefined}
+   */
+  getSection(section) {
+    return this.getAll()[section];
+  }
+}
+
+
+
+============================================================
+===== FILE: src/config/ConfigValidator.js =====
+============================================================
+
+/**
+ * @file ConfigValidator.js
+ * @description Валидатор конфигурации на базе Joi с расширенными схемами
+ */
+
+import Joi from 'joi';
+import { MINECRAFT_VERSION, CROP_CONFIG } from './constants.js';
+
+export class ConfigValidator {
+  constructor() {
+    this.schema = Joi.object({
+      bot: Joi.object({
+        username: Joi.string().min(3).max(16).default('DigitalFarmer'),
+        host: Joi.string().default('localhost'),
+        port: Joi.number().port().default(25565),
+        auth: Joi.string().valid('microsoft', 'mojang', 'offline').default('offline'),
+        version: Joi.alternatives().try(Joi.string(), Joi.boolean()).default(false)
+      }).required(),
+      
+      logger: Joi.object({
+        level: Joi.string().valid('debug', 'info', 'warn', 'error', 'fatal').default('info'),
+        saveToFile: Joi.boolean().default(true),
+        logDir: Joi.string().default('./logs')
+      }).default(),
+      
+      memory: Joi.object({
+        dataPath: Joi.string().default('./data'),
+        storagePath: Joi.string().default('./memory'),
+        autoSave: Joi.boolean().default(true),
+        saveInterval: Joi.number().min(1000).default(60000),
+        autoSaveIntervalMs: Joi.number().min(1000).default(60000)
+      }).default(),
+      
+      farming: Joi.object({
+        enabled: Joi.boolean().default(true),
+        searchRadius: Joi.number().min(8).max(64).default(CROP_CONFIG.SEARCH_RADIUS),
+        maxCropsPerBatch: Joi.number().min(1).max(100).default(20),
+        autoReplant: Joi.boolean().default(true),
+        autoBoneMeal: Joi.boolean().default(false),
+        cropTypes: Joi.array().items(Joi.string()).default(['wheat', 'carrots', 'potatoes', 'beetroots']),
+        replantImmediately: Joi.boolean().default(true)
+      }).default(),
+      
+      humanity: Joi.object({
+        enabled: Joi.boolean().default(true),
+        minDelayMs: Joi.number().min(0).default(50),
+        maxDelayMs: Joi.number().min(0).default(300),
+        randomDelayMin: Joi.number().min(0).default(100),
+        randomDelayMax: Joi.number().min(0).default(500),
+        lookAroundChance: Joi.number().min(0).max(1).default(0.1)
+      }).default(),
+      
+      survival: Joi.object({
+        foodThreshold: Joi.number().min(1).max(20).default(14),
+        sleepAtNight: Joi.boolean().default(true),
+        activeAtNight: Joi.boolean().default(false),
+        autoEat: Joi.boolean().default(true),
+        autoFlee: Joi.boolean().default(true)
+      }).default(),
+      
+      combat: Joi.object({
+        enabled: Joi.boolean().default(true),
+        allowPvP: Joi.boolean().default(false),
+        autoFlee: Joi.boolean().default(true),
+        fleeHealthThreshold: Joi.number().min(1).max(20).default(6),
+        attackRange: Joi.number().min(1).max(10).default(4),
+        fleeFromHostile: Joi.boolean().default(true),
+        attackDistance: Joi.number().min(1).max(10).default(4)
+      }).default(),
+      
+      dashboard: Joi.object({
+        enabled: Joi.boolean().default(true),
+        port: Joi.number().port().default(3001),
+        host: Joi.string().default('localhost')
+      }).default(),
+      
+      llm: Joi.object({
+        provider: Joi.string().valid('openai', 'anthropic', 'lmstudio', 'ollama').default('lmstudio'),
+        baseUrl: Joi.string().uri().optional(),
+        model: Joi.string().optional(),
+        apiKey: Joi.string().optional(),
+        timeoutMs: Joi.number().min(1000).default(30000),
+        maxTokens: Joi.number().min(10).max(4096).default(500),
+        temperature: Joi.number().min(0).max(2).default(0.7)
+      }).default(),
+      
+      health: Joi.object({
+        maxInactivityMs: Joi.number().min(30000).default(120000),
+        checkIntervalMs: Joi.number().min(1000).default(10000),
+        idleThresholdMs: Joi.number().min(10000).default(60000)
+      }).default(),
+      
+      security: Joi.object({
+        masterUser: Joi.string().optional(),
+        denyByDefault: Joi.boolean().default(true),
+        commandCooldownMs: Joi.number().min(500).default(3000),
+        maxCommandsPerMinute: Joi.number().min(1).default(20)
+      }).default()
+      
+    }).unknown(true);
+  }
+
+  /**
+   * Валидирует и возвращает нормализованную конфигурацию
+   * @param {Record<string, any>} config 
+   * @returns {Record<string, any>}
+   */
+  validate(config) {
+    const { error, value } = this.schema.validate(config, { 
+      abortEarly: false,
+      stripUnknown: false
+    });
+    
+    if (error) {
+      const details = error.details.map(d => `${d.path.join('.')}: ${d.message}`).join('; ');
+      throw new Error(`Config validation error: ${details}`);
+    }
+    
+    return value;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/config/OptimizedConfig.js =====
+============================================================
+
+/**
+ * @file OptimizedConfig.js
+ * @description Оптимизированная конфигурация с авто-определением версии и настройками производительности
+ */
+
+/**
+ * Настройки производительности
+ */
+export const PERFORMANCE_CONFIG = Object.freeze({
+  // Сканирование мира
+  SCAN_RADIUS_BLOCKS: 16,        // Радиус сканирования блоков
+  SCAN_INTERVAL_MS: 500,         // Интервал сканирования
+  MAX_BLOCKS_PER_SCAN: 100,      // Максимум блоков за скан
+  
+  // Навигация
+  PATHFINDING_TIMEOUT_MS: 10000, // Таймаут поиска пути
+  STUCK_DETECTION_MS: 5000,      // Время до определения застревания
+  
+  // Инвентарь
+  INVENTORY_CHECK_INTERVAL_MS: 1000,
+  AUTO_DEPOSIT_THRESHOLD: 0.9,   // Депозит при 90% заполнения
+  
+  // LLM
+  LLM_CACHE_TTL_MS: 60000,       // Кэш ответов LLM на 1 минуту
+  LLM_MAX_RETRIES: 2,
+  LLM_DECISION_INTERVAL_MS: 3000,
+  
+  // Чат
+  CHAT_COOLDOWN_MS: 600,
+  COMMAND_COOLDOWN_MS: 2000
+});
+
+/**
+ * Настройки автоматизации
+ */
+export const AUTOMATION_CONFIG = Object.freeze({
+  // Авто-авторизация
+  AUTO_LOGIN_ENABLED: true,
+  AUTO_REGISTER_ENABLED: true,
+  AUTH_DELAY_MIN_MS: 800,
+  AUTH_DELAY_MAX_MS: 2000,
+  
+  // Капчи
+  CAPTCHA_AUTO_SOLVE: true,
+  CAPTCHA_LLM_FALLBACK: true,    // Использовать LLM для сложных капч
+  
+  // Автономный режим
+  AUTONOMOUS_DEFAULT: false,     // Автономность по умолчанию выключена
+  AUTONOMOUS_TICK_MS: 3000,      // Интервал принятия решений
+  
+  // Выживание
+  AUTO_EAT_ENABLED: true,
+  AUTO_FLEE_ENABLED: true,
+  AUTO_SLEEP_ENABLED: false,     // Спать ночью (если есть кровать)
+  
+  // Фермерство
+  AUTO_REPLANT: true,            // Автопосадка после сбора
+  AUTO_BONE_MEAL: false,         // Использовать костную муку
+  AUTO_HOE: true                 // Автоматически мотыжить землю
+});
+
+/**
+ * Настройки LLM
+ */
+export const LLM_CONFIG = Object.freeze({
+  // Провайдеры (приоритет сверху вниз)
+  PROVIDERS: ['openai', 'anthropic', 'lmstudio', 'ollama'],
+  
+  // Модели по умолчанию
+  DEFAULT_MODELS: {
+    openai: 'gpt-4o-mini',
+    anthropic: 'claude-3-haiku-20240307',
+    lmstudio: 'local-model',
+    ollama: 'llama3.2'
+  },
+  
+  // Промпты
+  SYSTEM_PROMPTS: {
+    decision: 'Ты — автономный Minecraft-бот. Анализируй состояние и выбирай действие. Отвечай JSON.',
+    command: 'Ты — интерпретатор команд. Преобразуй команду в JSON-действие.',
+    chat: 'Ты — дружелюбный Minecraft-бот. Отвечай кратко (до 200 символов).',
+    captcha: 'Ты — решатель капч. Извлеки ответ из сообщения сервера.'
+  },
+  
+  // Лимиты
+  MAX_TOKENS: 500,
+  TEMPERATURE: 0.7,
+  TIMEOUT_MS: 30000
+});
+
+/**
+ * Настройки безопасности
+ */
+export const SAFETY_CONFIG = Object.freeze({
+  // Здоровье
+  CRITICAL_HEALTH: 6,            // Критическое здоровье
+  LOW_HEALTH: 10,                // Низкое здоровье
+  
+  // Голод
+  CRITICAL_FOOD: 6,
+  LOW_FOOD: 10,
+  
+  // Опасность
+  DANGER_RADIUS: 16,             // Радиус обнаружения мобов
+  FLEE_DISTANCE: 24,             // Дистанция убегания
+  
+  // Падение
+  MAX_SAFE_FALL: 3,              // Максимальная безопасная высота падения
+  
+  // Лава/огонь
+  AVOID_LAVA: true,
+  AVOID_FIRE: true,
+  AVOID_CACTUS: true
+});
+
+/**
+ * Получает оптимальную версию Minecraft для подключения
+ * @returns {string|false} — версия или false для авто-определения
+ */
+export function getOptimalVersion() {
+  // false = авто-определение версии сервера
+  // Это самый надёжный вариант — mineflayer сам определит версию
+  const envVersion = process.env.BOT_VERSION;
+  
+  if (envVersion && envVersion !== 'auto') {
+    return envVersion;
+  }
+  
+  return false; // Авто-определение
+}
+
+/**
+ * Получает полную конфигурацию бота
+ * @returns {Object}
+ */
+export function getFullConfig() {
+  return {
+    performance: PERFORMANCE_CONFIG,
+    automation: AUTOMATION_CONFIG,
+    llm: LLM_CONFIG,
+    safety: SAFETY_CONFIG,
+    version: getOptimalVersion()
+  };
+}
+
+
+
+============================================================
+===== FILE: src/config/constants.js =====
+============================================================
+
+/**
+ * @file constants.js
+ * @description Централизованные константы приложения
+ */
+
+export const MINECRAFT_VERSION = '1.20.4';
+
+export const EVENTS = Object.freeze({
+  // Application lifecycle
+  APP_START: 'application.start',
+  APP_READY: 'application.ready',
+  APP_SHUTDOWN: 'application.shutdown',
+  APP_ERROR: 'application.error',
+
+  // Bot connection
+  BOT_SPAWN: 'bot.spawn',
+  BOT_LOGIN: 'bot.login',
+  BOT_DISCONNECT: 'bot.disconnect',
+  BOT_KICKED: 'bot.kicked',
+  BOT_DEATH: 'bot.death',
+  BOT_RESPAWN: 'bot.respawn',
+  BOT_HEALTH_CHANGED: 'bot.health_changed',
+
+  // Inventory
+  INVENTORY_CHANGED: 'inventory.changed',
+  INVENTORY_FULL: 'inventory.full',
+  INVENTORY_EMPTY: 'inventory.empty',
+
+  // Tools
+  TOOL_BROKEN: 'tool.broken',
+  TOOL_CHANGED: 'tool.changed',
+
+  // Navigation
+  NAVIGATION_STARTED: 'navigation.started',
+  NAVIGATION_FINISHED: 'navigation.finished',
+  NAVIGATION_FAIL: 'navigation.fail',
+  NAVIGATION_STUCK: 'navigation.stuck',
+
+  // Combat
+  COMBAT_STARTED: 'combat.started',
+  COMBAT_FINISHED: 'combat.finished',
+  COMBAT_DAMAGE: 'combat.damage',
+
+  // Planner
+  PLANNER_TASK_CREATED: 'planner.task.created',
+  PLANNER_TASK_FINISHED: 'planner.task.finished',
+  PLAN_START: 'plan:start',
+  PLAN_STEP: 'plan:step',
+  PLAN_COMPLETE: 'plan:complete',
+
+  // Agent
+  AGENT_GOAL_SELECTED: 'agent:goal_selected',
+  AGENT_TICK: 'agent:tick',
+
+  // FSM
+  FSM_CHANGED: 'fsm.changed',
+
+  // Memory
+  MEMORY_SAVED: 'memory.saved',
+  MEMORY_LOADED: 'memory.loaded',
+
+  // Config
+  CONFIG_LOADED: 'config.loaded',
+  CONFIG_CHANGED: 'config.changed',
+
+  // Danger & Survival
+  DANGER_DETECTED: 'danger.detected',
+  REFLEX_INTERRUPT: 'reflex.interrupt',
+  SURVIVAL_EAT: 'survival.eat',
+  SURVIVAL_SLEEP: 'survival.sleep',
+
+  // Features
+  HOME_SET: 'home:set_request',
+  HOME_GO: 'home:go_request',
+  GUARD_TOGGLE: 'guard:toggle',
+  TRADE_TOGGLE: 'trade:toggle',
+  SLEEP_REQUEST: 'sleep:request',
+  BUILD_REQUEST: 'build:request',
+  CRAFT_REQUEST: 'craft:request',
+  PVP_TOGGLE: 'pvp:toggle',
+  AUTONOMOUS_TOGGLE: 'autonomous:toggle'
+});
+
+export const THRESHOLDS = Object.freeze({
+  CRITICAL_HEALTH_THRESHOLD: 6,
+  LOW_HEALTH_THRESHOLD: 10,
+  FOOD_THRESHOLD: 14,
+  CRITICAL_FOOD_THRESHOLD: 6,
+  MAX_SAFE_FALL_HEIGHT: 3,
+  MIN_OXYGEN_LEVEL: 4
+});
+
+export const TIMEOUTS = Object.freeze({
+  ACTUATOR_DEFAULT_MS: 15000,
+  NAVIGATION_TIMEOUT_MS: 30000,
+  CHEST_ACTION_TIMEOUT_MS: 10000,
+  CONNECTION_TIMEOUT_MS: 30000,
+  
+  // Health Monitor — увеличены для предотвращения ложных срабатываний
+  HEALTH_MONITOR_CHECK_INTERVAL_MS: 10000,
+  HEALTH_MONITOR_MAX_INACTIVITY_MS: 120000,
+  HEALTH_MONITOR_IDLE_THRESHOLD_MS: 60000,
+  
+  // Reconnect
+  RECONNECT_BASE_DELAY_MS: 5000,
+  RECONNECT_MAX_DELAY_MS: 60000,
+  RECONNECT_MAX_ATTEMPTS: 10,
+  
+  // Shutdown
+  SHUTDOWN_HANDLER_TIMEOUT_MS: 10000,
+  SHUTDOWN_TOTAL_TIMEOUT_MS: 30000
+});
+
+export const CROP_CONFIG = Object.freeze({
+  SEARCH_RADIUS: 32,
+  MAX_CROPS_PER_BATCH: 20,
+  REPLANT_DELAY_MS: 500
+});
+
+export const SECURITY = Object.freeze({
+  COMMAND_COOLDOWN_MS: 3000,
+  MAX_COMMANDS_PER_MINUTE: 20,
+  CHAT_MESSAGE_MAX_LENGTH: 256,
+  RATE_LIMIT_WINDOW_MS: 60000
+});
+
+export const LIMITS = Object.freeze({
+  MAX_EVENT_LISTENERS: 100,
+  MAX_SSE_CLIENTS: 50,
+  MAX_CACHED_LOCATIONS: 1000,
+  MAX_LOG_ENTRIES: 10000
+});
+
+
+
+============================================================
+===== FILE: src/core/AutoUpdater.js =====
+============================================================
+
+/**
+ * @file AutoUpdater.js
+ * @description Автоматическое обновление бота при новых версиях
+ */
+
+import fs from 'fs';
+import path from 'path';
+import { exec } from 'child_process';
+import { promisify } from 'util';
+
+const execAsync = promisify(exec);
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+export class AutoUpdater {
+  /**
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {boolean} [options.enabled]
+   * @param {number} [options.checkIntervalMs]
+   * @param {string} [options.repoUrl]
+   */
+  constructor(logger = undefined, eventBus = undefined, options = {}) {
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.enabled = options.enabled ?? false;
+    this.checkIntervalMs = options.checkIntervalMs ?? 3600000; // 1 час
+    this.repoUrl = options.repoUrl || '';
+    
+    this._timer = null;
+    this._isUpdating = false;
+    this._lastCheck = 0;
+  }
+
+  /**
+   * Запуск периодической проверки обновлений
+   */
+  start() {
+    if (!this.enabled || this._timer) return;
+    
+    this.logger?.info('[AutoUpdater] Started, checking every', this.checkIntervalMs / 1000, 'seconds');
+    
+    this._timer = setInterval(() => this._checkForUpdates(), this.checkIntervalMs);
+    this._timer.unref?.();
+    
+    // Первая проверка через 10 секунд после старта
+    setTimeout(() => this._checkForUpdates(), 10000);
+  }
+
+  /**
+   * Остановка
+   */
+  stop() {
+    if (this._timer) {
+      clearInterval(this._timer);
+      this._timer = null;
+    }
+    this.logger?.info('[AutoUpdater] Stopped');
+  }
+
+  /**
+   * Проверка наличия обновлений
+   * @private
+   */
+  async _checkForUpdates() {
+    if (this._isUpdating) return;
+    
+    const now = Date.now();
+    if (now - this._lastCheck < this.checkIntervalMs) return;
+    this._lastCheck = now;
+    
+    try {
+      // Проверяем git remote
+      const { stdout } = await execAsync('git fetch origin && git status -uno');
+      
+      if (stdout.includes('behind')) {
+        this.logger?.info('[AutoUpdater] New version available!');
+        this.eventBus?.emitEvent('updater:available', {});
+        
+        // Автоматическое обновление если включено
+        if (this.enabled) {
+          await this._performUpdate();
+        }
+      }
+    } catch (err) {
+      // Git не настроен или нет remote — игнорируем
+      this.logger?.debug('[AutoUpdater] Update check skipped:', err.message);
+    }
+  }
+
+  /**
+   * Выполнение обновления
+   * @private
+   */
+  async _performUpdate() {
+    if (this._isUpdating) return;
+    this._isUpdating = true;
+    
+    this.logger?.info('[AutoUpdater] Starting update...');
+    this.eventBus?.emitEvent('updater:started', {});
+    
+    try {
+      // Pull изменений
+      await execAsync('git pull origin main');
+      
+      // Установка зависимостей
+      await execAsync('npm install');
+      
+      this.logger?.info('[AutoUpdater] Update completed, restarting...');
+      this.eventBus?.emitEvent('updater:completed', {});
+      
+      // Перезапуск через PM2 или прямой exit
+      if (process.env.PM2_HOME) {
+        await execAsync('pm2 restart digital-farmer');
+      } else {
+        process.exit(0); // PM2 или внешний watchdog перезапустит
+      }
+    } catch (err) {
+      this.logger?.error('[AutoUpdater] Update failed:', err.message);
+      this.eventBus?.emitEvent('updater:failed', { error: err.message });
+    } finally {
+      this._isUpdating = false;
+    }
+  }
+
+  /**
+   * Ручная проверка обновлений
+   * @returns {Promise<boolean>}
+   */
+  async checkNow() {
+    await this._checkForUpdates();
+    return this._isUpdating;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/core/BackupManager.js =====
+============================================================
+
+/**
+ * @file BackupManager.js
+ * @description Автоматический бэкап SQLite и конфигов с ротацией
+ */
+
+import fs from 'fs';
+import path from 'path';
+import { createGzip } from 'zlib';
+import { pipeline } from 'stream/promises';
+import { createReadStream, createWriteStream } from 'fs';
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+export class BackupManager {
+  /**
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {boolean} [options.enabled]
+   * @param {number} [options.intervalMs]
+   * @param {string} [options.backupDir]
+   * @param {number} [options.maxBackups]
+   * @param {string[]} [options.includePaths]
+   */
+  constructor(logger = undefined, eventBus = undefined, options = {}) {
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.enabled = options.enabled ?? true;
+    this.intervalMs = options.intervalMs ?? 3600000; // 1 час
+    this.backupDir = path.resolve(process.cwd(), options.backupDir || './backups');
+    this.maxBackups = options.maxBackups ?? 10;
+    this.includePaths = options.includePaths || [
+      './data',
+      './config/settings.json'
+    ];
+
+    this._timer = null;
+    this._isBackingUp = false;
+  }
+
+  /**
+   * Запуск периодического бэкапа
+   */
+  start() {
+    if (!this.enabled || this._timer) return;
+
+    this._ensureBackupDir();
+    this.logger?.info(`[Backup] Started, interval: ${this.intervalMs / 1000}s`);
+
+    this._timer = setInterval(() => this._performBackup(), this.intervalMs);
+    if (typeof this._timer.unref === 'function') this._timer.unref();
+
+    // Первый бэкап через 30 секунд
+    setTimeout(() => this._performBackup(), 30000);
+  }
+
+  /**
+   * Остановка
+   */
+  stop() {
+    if (this._timer) {
+      clearInterval(this._timer);
+      this._timer = null;
+    }
+    this.logger?.info('[Backup] Stopped');
+  }
+
+  /**
+   * Выполнение бэкапа
+   * @returns {Promise<string|null>} Путь к бэкапу или null
+   */
+  async _performBackup() {
+    if (this._isBackingUp) return null;
+    this._isBackingUp = true;
+
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const backupName = `backup_${timestamp}`;
+    const backupPath = path.join(this.backupDir, backupName);
+
+    try {
+      this._ensureBackupDir();
+      fs.mkdirSync(backupPath, { recursive: true });
+
+      let backedUp = 0;
+
+      for (const includePath of this.includePaths) {
+        const resolved = path.resolve(process.cwd(), includePath);
+        
+        if (!fs.existsSync(resolved)) continue;
+
+        const stat = fs.statSync(resolved);
+        const destName = path.basename(resolved);
+        const destPath = path.join(backupPath, destName);
+
+        if (stat.isDirectory()) {
+          await this._copyDirCompressed(resolved, destPath);
+        } else {
+          fs.copyFileSync(resolved, destPath);
+        }
+        backedUp++;
+      }
+
+      // Ротация старых бэкапов
+      this._rotateBackups();
+
+      this.logger?.info(`[Backup] Created: ${backupName} (${backedUp} items)`);
+      this.eventBus?.emitEvent('backup:completed', { path: backupPath, items: backedUp });
+
+      return backupPath;
+
+    } catch (err) {
+      this.logger?.error('[Backup] Failed', { error: err.message });
+      this.eventBus?.emitEvent('backup:failed', { error: err.message });
+      
+      // Очистка неудачного бэкапа
+      try {
+        if (fs.existsSync(backupPath)) {
+          fs.rmSync(backupPath, { recursive: true, force: true });
+        }
+      } catch { /* ignore */ }
+      
+      return null;
+    } finally {
+      this._isBackingUp = false;
+    }
+  }
+
+  /**
+   * Копирование директории со сжатием SQLite файлов
+   * @param {string} src
+   * @param {string} dest
+   * @private
+   */
+  async _copyDirCompressed(src, dest) {
+    fs.mkdirSync(dest, { recursive: true });
+    
+    const entries = fs.readdirSync(src, { withFileTypes: true });
+    
+    for (const entry of entries) {
+      const srcPath = path.join(src, entry.name);
+      const destPath = path.join(dest, entry.name);
+
+      if (entry.isDirectory()) {
+        await this._copyDirCompressed(srcPath, destPath);
+      } else if (entry.name.endsWith('.db') || entry.name.endsWith('.sqlite')) {
+        // Сжимаем базы данных
+        await this._compressFile(srcPath, destPath + '.gz');
+      } else {
+        fs.copyFileSync(srcPath, destPath);
+      }
+    }
+  }
+
+  /**
+   * Сжатие файла через gzip
+   * @param {string} src
+   * @param {string} dest
+   * @private
+   */
+  async _compressFile(src, dest) {
+    const gzip = createGzip({ level: 6 });
+    const source = createReadStream(src);
+    const destination = createWriteStream(dest);
+    await pipeline(source, gzip, destination);
+  }
+
+  /**
+   * Ротация старых бэкапов
+   * @private
+   */
+  _rotateBackups() {
+    try {
+      const backups = fs.readdirSync(this.backupDir)
+        .filter(name => name.startsWith('backup_'))
+        .map(name => ({
+          name,
+          path: path.join(this.backupDir, name),
+          time: fs.statSync(path.join(this.backupDir, name)).mtimeMs
+        }))
+        .sort((a, b) => b.time - a.time);
+
+      // Удаляем лишние
+      for (let i = this.maxBackups; i < backups.length; i++) {
+        fs.rmSync(backups[i].path, { recursive: true, force: true });
+        this.logger?.debug(`[Backup] Rotated out: ${backups[i].name}`);
+      }
+    } catch (err) {
+      this.logger?.warn('[Backup] Rotation failed', { error: err.message });
+    }
+  }
+
+  /**
+   * @private
+   */
+  _ensureBackupDir() {
+    if (!fs.existsSync(this.backupDir)) {
+      fs.mkdirSync(this.backupDir, { recursive: true });
+    }
+  }
+
+  /**
+   * Ручной бэкап
+   * @returns {Promise<string|null>}
+   */
+  async backupNow() {
+    return this._performBackup();
+  }
+
+  /**
+   * Список доступных бэкапов
+   * @returns {Array<{ name: string, path: string, size: number, created: Date }>}
+   */
+  listBackups() {
+    try {
+      if (!fs.existsSync(this.backupDir)) return [];
+      
+      return fs.readdirSync(this.backupDir)
+        .filter(name => name.startsWith('backup_'))
+        .map(name => {
+          const backupPath = path.join(this.backupDir, name);
+          const stat = fs.statSync(backupPath);
+          return {
+            name,
+            path: backupPath,
+            size: this._getDirSize(backupPath),
+            created: stat.mtime
+          };
+        })
+        .sort((a, b) => b.created.getTime() - a.created.getTime());
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * @param {string} dirPath
+   * @returns {number}
+   * @private
+   */
+  _getDirSize(dirPath) {
+    let size = 0;
+    try {
+      const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+      for (const entry of entries) {
+        const fullPath = path.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          size += this._getDirSize(fullPath);
+        } else {
+          size += fs.statSync(fullPath).size;
+        }
+      }
+    } catch { /* ignore */ }
+    return size;
+  }
+}
+
+
+============================================================
+===== FILE: src/core/Bootstrap.js =====
+============================================================
+
+/**
+ * @file Bootstrap.js
+ * @description Enterprise-grade Bootstrap с ServiceRegistry и Graceful Shutdown
+ */
+
+import { ConfigLoader } from '../config/ConfigLoader.js';
+import { Logger } from '../logger/Logger.js';
+import { EventBus } from './EventBus.js';
+import { ServiceRegistry } from './ServiceRegistry.js';
+import { Lifecycle, LIFECYCLE_STATES } from './Lifecycle.js';
+import { ShutdownManager } from './ShutdownManager.js';
+import { HealthMonitor } from './HealthMonitor.js';
+import { BotClient } from '../bot/Client.js';
+import { BotEvents } from '../bot/Events.js';
+import { ReconnectStrategy } from '../bot/Reconnect.js';
+import { EVENTS } from '../config/constants.js';
+import { BotCore } from './BotCore.js';
+
+export class Bootstrap {
+  /**
+   * Инициализация инфраструктурных сервисов
+   * @private
+   */
+  static _buildContainer() {
+    const registry = new ServiceRegistry();
+
+    // 1. Конфигурация
+    const config = new ConfigLoader().load();
+    registry.register('config', config, { priority: 0 });
+
+    // 2. Логгер
+    const logger = new Logger(config.logger);
+    registry.register('logger', logger, { priority: 1 });
+
+    // 3. EventBus
+    const eventBus = new EventBus(logger.child('EventBus'));
+    registry.register('eventBus', eventBus, { priority: 2 });
+
+    // 4. Lifecycle
+    const lifecycle = new Lifecycle(eventBus, logger.child('Lifecycle'));
+    registry.register('lifecycle', lifecycle, { priority: 3 });
+
+    // 5. ShutdownManager
+    const shutdownManager = new ShutdownManager(eventBus, logger.child('ShutdownManager'));
+    shutdownManager.setupSignalHandlers();
+    registry.register('shutdownManager', shutdownManager, { priority: 4 });
+
+    // 6. HealthMonitor
+    const healthMonitor = new HealthMonitor(
+      shutdownManager, 
+      logger.child('HealthMonitor'),
+      eventBus,
+      config.health
+    );
+    registry.register('healthMonitor', healthMonitor, { priority: 5 });
+
+    // 7. BotClient
+    const botClient = new BotClient(config.bot, logger.child('BotClient'), eventBus);
+    registry.register('botClient', botClient, { priority: 10 });
+
+    // 8. ReconnectStrategy
+    const reconnectStrategy = new ReconnectStrategy(shutdownManager, logger.child('Reconnect'), botClient);
+    registry.register('reconnectStrategy', reconnectStrategy, { priority: 11 });
+
+    return registry;
+  }
+
+  /**
+   * Запуск приложения
+   */
+  static async start() {
+    const registry = Bootstrap._buildContainer();
+    
+    const logger = registry.get('logger');
+    const eventBus = registry.get('eventBus');
+    const lifecycle = registry.get('lifecycle');
+    const shutdownManager = registry.get('shutdownManager');
+    const healthMonitor = registry.get('healthMonitor');
+    const botClient = registry.get('botClient');
+    const reconnectStrategy = registry.get('reconnectStrategy');
+    const config = registry.get('config');
+
+    // Подписка healthMonitor на события прогресса
+    const progressEvents = [
+      'plan:start', 'plan:step', 'plan:complete',
+      'agent:goal_selected', 'agent:tick',
+      EVENTS.BOT_SPAWN, EVENTS.BOT_RESPAWN
+    ];
+    
+    for (const event of progressEvents) {
+      eventBus.onEvent(event, () => healthMonitor.touch());
+    }
+
+    // Heartbeat на любое событие бота
+    eventBus.onEvent(EVENTS.BOT_LOGIN, () => healthMonitor.heartbeat());
+
+    // Регистрация shutdown handlers
+    shutdownManager.registerHandler(async () => {
+      logger.info('[Bootstrap] Shutting down services...');
+      healthMonitor.stop();
+      botClient.disconnect();
+    }, { name: 'core_shutdown', priority: 10 });
+
+    // Обработка дисконнектов
+    eventBus.onEvent(EVENTS.BOT_KICKED, (data) => {
+      reconnectStrategy.handleDisconnect(`kicked: ${data?.reason}`);
+    });
+    
+    eventBus.onEvent(EVENTS.BOT_DISCONNECT, (data) => {
+      reconnectStrategy.handleDisconnect(`disconnect: ${data?.reason}`);
+    });
+
+    // Переходы состояния
+    lifecycle.transitionTo(LIFECYCLE_STATES.INIT);
+    lifecycle.transitionTo(LIFECYCLE_STATES.CONNECTING);
+
+    try {
+      // Подключение бота
+      const bot = await botClient.connect();
+      registry.register('bot', bot, { priority: 20 });
+
+      // Привязка событий бота
+      const botEvents = new BotEvents(bot, eventBus, logger.child('BotEvents'));
+      botEvents.bind();
+      registry.register('botEvents', botEvents, { priority: 21 });
+
+      // Создание BotCore
+      const botCore = new BotCore(bot, registry);
+      registry.register('botCore', botCore, { priority: 30 });
+      
+      // Запуск BotCore
+      botCore.start();
+
+      // Shutdown handler для BotCore
+      shutdownManager.registerHandler(async () => {
+        botCore.stop();
+      }, { name: 'botcore_shutdown', priority: 20 });
+
+      // Запуск HealthMonitor
+      healthMonitor.start();
+
+      // Финальные переходы
+      lifecycle.transitionTo(LIFECYCLE_STATES.READY);
+      lifecycle.transitionTo(LIFECYCLE_STATES.RUNNING);
+
+      eventBus.emitEvent(EVENTS.APP_READY);
+      logger.info('🌾 Digital Farmer started and running.');
+
+      return registry;
+      
+    } catch (err) {
+      logger.fatal('Failed during bootstrap startup', { error: err.message, stack: err.stack });
+      lifecycle.transitionTo(LIFECYCLE_STATES.ERROR);
+      await shutdownManager.gracefulExit(1, 'bootstrap_failure');
+    }
+  }
+}
+
+
+
+============================================================
+===== FILE: src/core/BotCore.js =====
+============================================================
+
+/**
+ * @file BotCore.js
+ * @description Интеграционный модуль с ServiceRegistry и без глухих catch
+ */
+
+import { ActuatorManager } from '../actions/ActuatorManager.js';
+import { PathfinderAdapter } from '../navigation/PathfinderAdapter.js';
+import { StuckDetector } from '../navigation/StuckDetector.js';
+import { PerceptionManager } from '../perception/PerceptionManager.js';
+import { WorldModel } from '../perception/WorldModel.js';
+import { EntityTracker } from '../perception/EntityTracker.js';
+import { FarmingService } from '../farming/FarmingService.js';
+import { MemoryManager } from '../memory/MemoryManager.js';
+import { SQLiteMemoryStorage } from '../memory/SQLiteMemoryStorage.js';
+import { DecisionEngine } from '../decision/DecisionEngine.js';
+import { Planner } from '../planner/Planner.js';
+import { DangerDetector } from '../combat/DangerDetector.js';
+import { FleeManager } from '../combat/FleeManager.js';
+import { ReflexManager } from '../reflexes/ReflexManager.js';
+import { SurvivalManager } from '../survival/SurvivalManager.js';
+import { HumanityLayer } from '../humanity/HumanityLayer.js';
+import { InventoryManager } from '../inventory/InventoryManager.js';
+import { ChatCommandHandler } from '../cli/ChatCommandHandler.js';
+
+import { CombatEngine } from '../combat/CombatEngine.js';
+import { BossFightEngine } from '../bossfight/BossFightEngine.js';
+import { MobFarmMode } from '../combat/MobFarmMode.js';
+import { LumberjackEngine } from '../gathering/LumberjackEngine.js';
+import { MiningEngine } from '../gathering/MiningEngine.js';
+import { HusbandryEngine } from '../gathering/HusbandryEngine.js';
+import { CraftingEngine } from '../crafting/CraftingEngine.js';
+import { BuildingEngine } from '../building/BuildingEngine.js';
+import { ExplorationEngine } from '../exploration/ExplorationEngine.js';
+import { TradingEngine } from '../economy/TradingEngine.js';
+import { SocialEngine } from '../social/SocialEngine.js';
+import { DashboardServer } from '../dashboard/DashboardServer.js';
+
+import { ArmorManager } from '../inventory/ArmorManager.js';
+import { AutoEquip } from '../inventory/AutoEquip.js';
+import { NavigationGuard } from '../navigation/NavigationGuard.js';
+import { SkillRegistry } from '../skills/SkillRegistry.js';
+import { registerAllSkills } from '../skills/SkillFactory.js';
+import { GOAPPlanner } from '../planner/GOAPPlanner.js';
+import { GoalManager } from '../planner/GoalManager.js';
+import { PlanExecutor } from '../planner/PlanExecutor.js';
+import { WorldStateMapper } from '../planner/WorldStateMapper.js';
+import { registerStrategicGoals } from '../planner/StrategicGoals.js';
+import { AgentLoop } from '../agent/AgentLoop.js';
+import { LLMAgent } from '../agent/LLMAgent.js';
+
+import { HomeSystem } from '../features/HomeSystem.js';
+import { AutoTrader } from '../features/AutoTrader.js';
+import { AutoDefense } from '../features/AutoDefense.js';
+import { AutoBuilder } from '../features/AutoBuilder.js';
+import { AutoCrafter } from '../features/AutoCrafter.js';
+import { AutoSleep } from '../features/AutoSleep.js';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('./ServiceRegistry.js').ServiceRegistry} ServiceRegistry
+ */
+
+export class BotCore {
+  /**
+   * @param {Bot} bot
+   * @param {ServiceRegistry} registry
+   */
+  constructor(bot, registry) {
+    this.bot = bot;
+    this.registry = registry;
+
+    const logger = registry.get('logger');
+    const eventBus = registry.get('eventBus');
+    const lifecycle = registry.get('lifecycle');
+    const config = registry.get('config');
+
+    this.logger = logger.child('BotCore');
+    this.eventBus = eventBus;
+    this.config = config;
+
+    // === Core Services ===
+    this._registerCoreServices(bot, registry, logger, eventBus, config);
+    
+    // === Combat & Survival ===
+    this._registerCombatServices(bot, registry, logger, eventBus, config);
+    
+    // === Gathering & Crafting ===
+    this._registerGatheringServices(bot, registry, logger);
+    
+    // === High-level Engines ===
+    this._registerHighLevelEngines(bot, registry, logger, eventBus, config);
+    
+    // === Features ===
+    this._registerFeatures(bot, registry, logger, eventBus);
+    
+    // === Planning & AI ===
+    this._registerPlanningServices(bot, registry, logger, eventBus);
+    
+    // === Event Handlers ===
+    this._bindEventHandlers(registry, logger, eventBus, lifecycle, config);
+  }
+
+  /**
+   * Регистрация core-сервисов
+   * @private
+   */
+  _registerCoreServices(bot, registry, logger, eventBus, config) {
+    // Actuator
+    this.actuator = new ActuatorManager(bot, logger.child('ActuatorManager'));
+    registry.register('actuator', this.actuator, { priority: 50 });
+
+    // Navigation
+    this.navigation = new PathfinderAdapter(bot, logger.child('Navigation'), eventBus);
+    registry.register('navigation', this.navigation, { priority: 51 });
+
+    this.stuckDetector = new StuckDetector(bot, this.navigation, eventBus, logger.child('StuckDetector'));
+    registry.register('stuckDetector', this.stuckDetector, { priority: 52 });
+
+    // Perception
+    this.entityTracker = new EntityTracker(bot);
+    registry.register('entityTracker', this.entityTracker, { priority: 53 });
+
+    this.perception = new PerceptionManager(bot, eventBus, logger.child('Perception'));
+    registry.register('perception', this.perception, { priority: 54 });
+
+    this.worldModel = new WorldModel(bot, this.entityTracker, this.perception.cropScanner, this.perception.chestIndexer, logger.child('WorldModel'));
+    registry.register('worldModel', this.worldModel, { priority: 55 });
+
+    // Reflexes
+    this.reflexes = new ReflexManager(bot, eventBus, logger.child('ReflexManager'));
+    registry.register('reflexes', this.reflexes, { priority: 56 });
+    this.reflexes.bind();
+
+    // Survival
+    this.survival = new SurvivalManager(bot, this.actuator, eventBus, logger.child('SurvivalManager'), config.survival);
+    registry.register('survival', this.survival, { priority: 57 });
+    this.survival.bind();
+
+    // Memory
+    this.sqliteStorage = new SQLiteMemoryStorage(config.memory?.dataPath || './data', logger.child('SQLiteStorage'));
+    registry.register('sqliteStorage', this.sqliteStorage, { priority: 58 });
+
+    this.memory = new MemoryManager(this.sqliteStorage, eventBus, logger.child('Memory'));
+    registry.register('memory', this.memory, { priority: 59 });
+
+    // Inventory helpers
+    this.armorManager = new ArmorManager(bot, logger.child('ArmorManager'));
+    registry.register('armorManager', this.armorManager, { priority: 60 });
+
+    this.navigationGuard = new NavigationGuard(this.navigation, logger.child('NavigationGuard'), this.actuator, eventBus);
+    registry.register('navigationGuard', this.navigationGuard, { priority: 61 });
+
+    // AutoEquip (опционально)
+    try {
+      this.autoEquip = new AutoEquip(bot, this.inventory, this.armorManager, eventBus, logger.child('AutoEquip'));
+      registry.register('autoEquip', this.autoEquip, { priority: 62 });
+    } catch (err) {
+      this.logger.warn('AutoEquip initialization failed', { error: err.message });
+      this.autoEquip = null;
+    }
+  }
+
+  /**
+   * Регистрация боевых сервисов
+   * @private
+   */
+  _registerCombatServices(bot, registry, logger, eventBus, config) {
+    const combatConfig = config.combat || { allowPvP: false };
+    
+    this.combat = new CombatEngine(bot, this.actuator, this.navigation, this.worldModel, logger.child('Combat'), combatConfig);
+    registry.register('combat', this.combat, { priority: 70 });
+
+    this.mobFarm = new MobFarmMode(bot, this.combat, this.navigation, logger.child('MobFarm'));
+    registry.register('mobFarm', this.mobFarm, { priority: 71 });
+
+    try {
+      this.combat.bind(bot);
+    } catch (err) {
+      this.logger.warn('Combat bind failed', { error: err.message });
+    }
+
+    try {
+      this.bossFight = new BossFightEngine(bot, this.combat, this.navigation, logger.child('BossFight'), eventBus);
+      registry.register('bossFight', this.bossFight, { priority: 72 });
+    } catch (err) {
+      this.logger.warn('BossFight initialization failed', { error: err.message });
+      this.bossFight = null;
+    }
+
+    this.dangerDetector = new DangerDetector(bot, logger.child('DangerDetector'));
+    registry.register('dangerDetector', this.dangerDetector, { priority: 73 });
+
+    this.fleeManager = new FleeManager(bot, this.navigation, logger.child('FleeManager'));
+    registry.register('fleeManager', this.fleeManager, { priority: 74 });
+  }
+
+  /**
+   * Регистрация сервисов сбора
+   * @private
+   */
+  _registerGatheringServices(bot, registry, logger) {
+    this.lumberjack = new LumberjackEngine(bot, this.actuator, this.navigation, logger.child('Lumberjack'));
+    registry.register('lumberjack', this.lumberjack, { priority: 80 });
+
+    this.mining = new MiningEngine(bot, this.actuator, this.navigation, logger.child('Mining'));
+    registry.register('mining', this.mining, { priority: 81 });
+
+    this.husbandry = new HusbandryEngine(bot, this.actuator, this.navigation, logger.child('Husbandry'));
+    registry.register('husbandry', this.husbandry, { priority: 82 });
+
+    this.crafting = new CraftingEngine(bot, this.actuator, this.navigation, logger.child('Crafting'));
+    registry.register('crafting', this.crafting, { priority: 83 });
+  }
+
+  /**
+   * Регистрация высокоуровневых движков
+   * @private
+   */
+  _registerHighLevelEngines(bot, registry, logger, eventBus, config) {
+    this.building = new BuildingEngine(bot, this.actuator, this.navigation, logger.child('Building'));
+    registry.register('building', this.building, { priority: 90 });
+
+    this.exploration = new ExplorationEngine(bot, this.navigation, this.sqliteStorage, logger.child('Exploration'));
+    registry.register('exploration', this.exploration, { priority: 91 });
+
+    this.trading = new TradingEngine(bot, this.navigation, this.sqliteStorage, logger.child('Trading'));
+    registry.register('trading', this.trading, { priority: 92 });
+
+    this.social = new SocialEngine(bot, this.navigation, undefined, logger.child('Social'));
+    registry.register('social', this.social, { priority: 93 });
+
+    // Dashboard
+    const dashboardPort = config.dashboard?.port || 3001;
+    this.dashboard = new DashboardServer(bot, this.sqliteStorage, logger.child('Dashboard'), eventBus, dashboardPort);
+    registry.register('dashboard', this.dashboard, { priority: 94 });
+
+    // Legacy services
+    this.farming = new FarmingService(bot, this.actuator, this.navigation, logger.child('Farming'));
+    registry.register('farming', this.farming, { priority: 95 });
+
+    this.decisionEngine = new DecisionEngine(logger.child('DecisionEngine'));
+    registry.register('decisionEngine', this.decisionEngine, { priority: 96 });
+
+    this.planner = new Planner(this.decisionEngine, eventBus, logger.child('Planner'));
+    registry.register('planner', this.planner, { priority: 97 });
+
+    this.humanity = new HumanityLayer(bot);
+    registry.register('humanity', this.humanity, { priority: 98 });
+
+    this.inventory = new InventoryManager(bot, this.actuator, this.navigation);
+    registry.register('inventory', this.inventory, { priority: 99 });
+  }
+
+  /**
+   * Регистрация Features
+   * @private
+   */
+  _registerFeatures(bot, registry, logger, eventBus) {
+    this.homeSystem = new HomeSystem(bot, logger.child('HomeSystem'), eventBus);
+    registry.register('homeSystem', this.homeSystem, { priority: 100 });
+
+    this.autoTrader = new AutoTrader(bot, logger.child('AutoTrader'), eventBus);
+    registry.register('autoTrader', this.autoTrader, { priority: 101 });
+
+    this.autoDefense = new AutoDefense(bot, logger.child('AutoDefense'), eventBus);
+    registry.register('autoDefense', this.autoDefense, { priority: 102 });
+    this.autoDefense.enable();
+
+    this.autoBuilder = new AutoBuilder(bot, logger.child('AutoBuilder'), eventBus);
+    registry.register('autoBuilder', this.autoBuilder, { priority: 103 });
+
+    this.autoCrafter = new AutoCrafter(bot, logger.child('AutoCrafter'), eventBus);
+    registry.register('autoCrafter', this.autoCrafter, { priority: 104 });
+
+    this.autoSleep = new AutoSleep(bot, logger.child('AutoSleep'), eventBus);
+    registry.register('autoSleep', this.autoSleep, { priority: 105 });
+    this.autoSleep.enable();
+  }
+
+  /**
+   * Регистрация Planning & AI сервисов
+   * @private
+   */
+  _registerPlanningServices(bot, registry, logger, eventBus) {
+    // Skills
+    this.skillRegistry = new SkillRegistry();
+    registry.register('skillRegistry', this.skillRegistry, { priority: 110 });
+
+    registerAllSkills({
+      bot,
+      combatEngine: this.combat,
+      lumberjackEngine: this.lumberjack,
+      miningEngine: this.mining,
+      husbandryEngine: this.husbandry,
+      craftingEngine: this.crafting,
+      farmingService: this.farming,
+      explorationEngine: this.exploration,
+      buildingEngine: this.building,
+      armorManager: this.armorManager,
+      survivalManager: this.survival
+    }, this.skillRegistry);
+
+    // GOAP
+    this.goapPlanner = new GOAPPlanner(this.skillRegistry);
+    registry.register('goapPlanner', this.goapPlanner, { priority: 111 });
+
+    this.goalManager = new GoalManager(logger.child('GoalManager'));
+    registry.register('goalManager', this.goalManager, { priority: 112 });
+    registerStrategicGoals(this.goalManager);
+
+    this.planExecutor = new PlanExecutor(this.skillRegistry, this.goapPlanner, eventBus, logger.child('PlanExecutor'));
+    registry.register('planExecutor', this.planExecutor, { priority: 113 });
+
+    this.stateMapper = new WorldStateMapper(bot);
+    registry.register('stateMapper', this.stateMapper, { priority: 114 });
+
+    // Agent Loop
+    this.agentLoop = new AgentLoop({
+      goalManager: this.goalManager,
+      planner: this.goapPlanner,
+      executor: this.planExecutor,
+      stateMapper: this.stateMapper,
+      armorManager: this.armorManager,
+      eventBus,
+      logger: logger.child('AgentLoop')
+    });
+    registry.register('agentLoop', this.agentLoop, { priority: 115 });
+
+    // LLM Agent
+    this.llmAgent = new LLMAgent(bot, logger.child('LLMAgent'), eventBus);
+    registry.register('llmAgent', this.llmAgent, { priority: 116 });
+  }
+
+  /**
+   * Привязка обработчиков событий
+   * @private
+   */
+  _bindEventHandlers(registry, logger, eventBus, lifecycle, config) {
+    const securityConfig = config.security || {};
+    
+    // Chat Commands
+    this.chatCommands = new ChatCommandHandler(
+      this.bot, 
+      lifecycle, 
+      logger.child('ChatCommand'), 
+      process.env.BOT_MASTER_USER, 
+      eventBus,
+      securityConfig
+    );
+    registry.register('chatCommands', this.chatCommands, { priority: 120 });
+
+    // Autonomous toggle
+    eventBus.onEvent('autonomous:toggle', (data) => {
+      if (data.enabled) {
+        this.llmAgent.enable();
+        logger.info('[BotCore] Autonomous LLM mode enabled');
+      } else {
+        this.llmAgent.disable();
+        logger.info('[BotCore] Autonomous LLM mode disabled');
+      }
+    });
+
+    // Feature toggles
+    let guardOn = false;
+    eventBus.onEvent('guard:toggle', () => {
+      guardOn = !guardOn;
+      if (guardOn) this.homeSystem.enableGuard();
+      else this.homeSystem.disableGuard();
+    });
+
+    let tradeOn = false;
+    eventBus.onEvent('trade:toggle', () => {
+      tradeOn = !tradeOn;
+      if (tradeOn) this.autoTrader.enable();
+      else this.autoTrader.disable();
+    });
+
+    let pvpOn = false;
+    eventBus.onEvent('pvp:toggle', () => {
+      pvpOn = !pvpOn;
+      if (pvpOn) this.autoDefense.enablePvP();
+      else this.autoDefense.disablePvP();
+    });
+
+    // Feature requests
+    eventBus.onEvent('home:set_request', () => this.homeSystem.setHome());
+    eventBus.onEvent('home:go_request', () => this.homeSystem.goHome().catch(err => {
+      logger.warn('[BotCore] goHome failed', { error: err.message });
+    }));
+    eventBus.onEvent('sleep:request', () => this.autoSleep.goToSleep().catch(err => {
+      logger.warn('[BotCore] goToSleep failed', { error: err.message });
+    }));
+    eventBus.onEvent('build:request', (data) => {
+      const type = data?.type || 'house';
+      const buildPromise = type === 'house' ? this.autoBuilder.buildSimpleHouse() :
+                          type === 'wall' ? this.autoBuilder.buildWall() :
+                          type === 'farm' ? this.autoBuilder.buildFarm() : null;
+      if (buildPromise) {
+        buildPromise.catch(err => logger.warn('[BotCore] Build failed', { error: err.message }));
+      }
+    });
+    eventBus.onEvent('craft:request', (data) => {
+      const item = (data?.item || 'wooden_pickaxe').replace(/ /g, '_');
+      this.autoCrafter.craftItem(item, 1).catch(err => {
+        logger.warn('[BotCore] Craft failed', { error: err.message });
+      });
+    });
+  }
+
+  /**
+   * Запуск всех фоновых процессов
+   */
+  start() {
+    this.stuckDetector.start();
+    this.chatCommands.bind();
+    
+    this.dashboard.start().catch(err => {
+      this.logger.warn('[BotCore] Dashboard start failed', { error: err.message });
+    });
+    
+    this.agentLoop.start();
+    
+    if (this.autoEquip && typeof this.autoEquip.start === 'function') {
+      this.autoEquip.start();
+    }
+
+    this.logger.info('[BotCore] All services started');
+  }
+
+  /**
+   * Остановка фоновых процессов
+   */
+  stop() {
+    this.logger.info('[BotCore] Stopping services...');
+    
+    this.stuckDetector.stop();
+    this.chatCommands.unbind();
+    
+    this.dashboard.stop().catch(err => {
+      this.logger.warn('[BotCore] Dashboard stop failed', { error: err.message });
+    });
+    
+    this.agentLoop.stop();
+    this.llmAgent.disable();
+    
+    if (this.autoEquip && typeof this.autoEquip.stop === 'function') {
+      this.autoEquip.stop();
+    }
+
+    // Закрытие SQLite
+    if (this.sqliteStorage && typeof this.sqliteStorage.close === 'function') {
+      this.sqliteStorage.close();
+    }
+
+    this.logger.info('[BotCore] All services stopped');
+  }
+}
+
+
+
+============================================================
+===== FILE: src/core/DependencyContainer.js =====
+============================================================
+
+/**
+ * @file DependencyContainer.js
+ * @description Контейнер внедрения зависимостей (Dependency Injection Container)
+ */
+
+export class DependencyContainer {
+  constructor() {
+    this.services = new Map();
+  }
+
+  /**
+   * Регистрирует сервис
+   * @param {string} name 
+   * @param {*} instance 
+   */
+  register(name, instance) {
+    if (this.services.has(name)) {
+      throw new Error(`Service '${name}' is already registered in DependencyContainer.`);
+    }
+    this.services.set(name, instance);
+  }
+
+  /**
+   * Извлекает сервис
+   * @param {string} name 
+   * @returns {*}
+   */
+  get(name) {
+    const service = this.services.get(name);
+    if (!service) {
+      throw new Error(`Service '${name}' not found in DependencyContainer.`);
+    }
+    return service;
+  }
+
+  /**
+   * Проверяет наличие сервиса
+   * @param {string} name 
+   * @returns {boolean}
+   */
+  has(name) {
+    return this.services.has(name);
+  }
+}
+
+
+
+============================================================
+===== FILE: src/core/EventBus.js =====
+============================================================
+
+/**
+ * @file EventBus.js
+ * @description Центральная шина событий (EventEmitter). Односторонние события module.action
+ */
+
+import EventEmitter from 'events';
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class EventBus extends EventEmitter {
+  /**
+   * @param {Logger} [logger]
+   */
+  constructor(logger) {
+    super();
+    this.logger = logger;
+    this.setMaxListeners(100);
+  }
+
+  /**
+   * Публикация события без ожидания ответа
+   * @param {string} eventName 
+   * @param {Record<string, any>} [payload] 
+   */
+  emitEvent(eventName, payload = {}) {
+    if (this.logger) {
+      this.logger.debug(`EventBus emitted [${eventName}]`, payload);
+    }
+    this.emit(eventName, payload);
+  }
+
+  /**
+   * Публикация отменяемого события
+   * @param {string} eventName 
+   * @param {Record<string, any>} [payload] 
+   * @returns {{ cancelled: boolean, payload: Record<string, any> }}
+   */
+  emitCancellableEvent(eventName, payload = {}) {
+    let cancelled = false;
+    const eventObj = {
+      ...payload,
+      cancel: () => {
+        cancelled = true;
+      },
+      get isCancelled() {
+        return cancelled;
+      }
+    };
+
+    const listeners = this.listeners(eventName);
+    for (const listener of listeners) {
+      if (cancelled) break;
+      listener(eventObj);
+    }
+
+    return { cancelled, payload: eventObj };
+  }
+
+  /**
+   * Подписка на событие с поддержкой приоритета
+   * @param {string} eventName 
+   * @param {(...args: any[]) => void} handler 
+   * @param {{ priority?: 'critical' | 'high' | 'normal' }} [options]
+   */
+  onEvent(eventName, handler, options = {}) {
+    if (options.priority === 'critical' || options.priority === 'high') {
+      this.prependListener(eventName, handler);
+    } else {
+      this.on(eventName, handler);
+    }
+  }
+
+  /**
+   * Одноразовая подписка
+   * @param {string} eventName 
+   * @param {(...args: any[]) => void} handler 
+   */
+  onceEvent(eventName, handler) {
+    this.once(eventName, handler);
+  }
+
+  /**
+   * Отписка от события
+   * @param {string} eventName 
+   * @param {(...args: any[]) => void} handler 
+   */
+  offEvent(eventName, handler) {
+    this.off(eventName, handler);
+  }
+}
+
+
+
+
+
+
+============================================================
+===== FILE: src/core/HealthMonitor.js =====
+============================================================
+
+/**
+ * @file HealthMonitor.js
+ * @description Watchdog-монитор с защитой от ложных срабатываний
+ * Отслеживает реальную активность, а не просто время
+ */
+
+import { TIMEOUTS } from '../config/constants.js';
+
+/**
+ * @typedef {import('./ShutdownManager.js').ShutdownManager} ShutdownManager
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('./EventBus.js').EventBus} EventBus
+ */
+
+export class HealthMonitor {
+  /**
+   * @param {ShutdownManager} shutdownManager
+   * @param {Logger} logger
+   * @param {EventBus} [eventBus]
+   * @param {{ maxInactivityMs?: number, checkIntervalMs?: number, idleThresholdMs?: number }} [options]
+   */
+  constructor(shutdownManager, logger, eventBus = undefined, options = {}) {
+    this.shutdownManager = shutdownManager;
+    this.logger = logger;
+    this.eventBus = eventBus;
+
+    // Настройки с защитой от ложных срабатываний
+    this.maxInactivityMs = options.maxInactivityMs ?? TIMEOUTS.HEALTH_MONITOR_MAX_INACTIVITY_MS ?? 120000;
+    this.checkIntervalMs = options.checkIntervalMs ?? TIMEOUTS.HEALTH_MONITOR_CHECK_INTERVAL_MS ?? 10000;
+    this.idleThresholdMs = options.idleThresholdMs ?? 60000;
+
+    this.lastProgressAt = Date.now();
+    this.lastActivityAt = Date.now();
+    this.isIdle = false;
+    this.consecutiveFailures = 0;
+    this.maxConsecutiveFailures = 3;
+
+    /** @type {NodeJS.Timeout | null} */
+    this._timer = null;
+    this._isRunning = false;
+
+    this._metrics = {
+      touches: 0,
+      idlePeriods: 0,
+      lastResetAt: Date.now()
+    };
+  }
+
+  /**
+   * Обновляет отметку активного прогресса
+   */
+  touch() {
+    const now = Date.now();
+    this.lastProgressAt = now;
+    this.lastActivityAt = now;
+    this.isIdle = false;
+    this.consecutiveFailures = 0;
+    this._metrics.touches++;
+  }
+
+  /**
+   * Отметка любой активности
+   */
+  heartbeat() {
+    this.lastActivityAt = Date.now();
+  }
+
+  /**
+   * Запуск мониторинга
+   */
+  start() {
+    if (this._isRunning) return;
+    this._isRunning = true;
+    this.touch();
+
+    this._timer = setInterval(() => this._check(), this.checkIntervalMs);
+    this._timer.unref?.();
+
+    this.logger?.info('[HealthMonitor] Started', {
+      maxInactivityMs: this.maxInactivityMs,
+      checkIntervalMs: this.checkIntervalMs
+    });
+  }
+
+  /**
+   * Остановка мониторинга
+   */
+  stop() {
+    this._isRunning = false;
+    if (this._timer) {
+      clearInterval(this._timer);
+      this._timer = null;
+    }
+    this.logger?.info('[HealthMonitor] Stopped');
+  }
+
+  /**
+   * Проверка состояния
+   * @private
+   */
+  _check() {
+    if (!this._isRunning) return;
+
+    const now = Date.now();
+    const timeSinceProgress = now - this.lastProgressAt;
+    const timeSinceActivity = now - this.lastActivityAt;
+
+    // Определяем idle-режим
+    if (timeSinceActivity > this.idleThresholdMs && !this.isIdle) {
+      this.isIdle = true;
+      this._metrics.idlePeriods++;
+      this.logger?.debug('[HealthMonitor] Entering idle mode');
+    }
+
+    // В idle-режиме не считаем отсутствие прогресса ошибкой
+    if (this.isIdle) {
+      this.heartbeat();
+      return;
+    }
+
+    // Проверка на реальное зависание
+    if (timeSinceProgress > this.maxInactivityMs) {
+      this.consecutiveFailures++;
+      
+      this.logger?.warn(`[HealthMonitor] Inactivity detected (${Math.round(timeSinceProgress/1000)}s), failure ${this.consecutiveFailures}/${this.maxConsecutiveFailures}`);
+
+      if (this.consecutiveFailures >= this.maxConsecutiveFailures) {
+        this.logger?.error('[HealthMonitor] Max consecutive failures reached. Escalating restart...');
+        this._escalate();
+      }
+    } else {
+      this.consecutiveFailures = 0;
+    }
+  }
+
+  /**
+   * Эскалация — graceful restart
+   * @private
+   */
+  async _escalate() {
+    this.stop();
+    
+    try {
+      await this.shutdownManager.gracefulExit(1, 'health_monitor_timeout');
+    } catch (err) {
+      this.logger?.fatal('[HealthMonitor] Failed to graceful exit', { error: err.message });
+      process.exit(1);
+    }
+  }
+
+  /**
+   * Получение метрик
+   * @returns {Object}
+   */
+  getMetrics() {
+    return {
+      ...this._metrics,
+      isIdle: this.isIdle,
+      isRunning: this._isRunning,
+      lastProgressAgo: Date.now() - this.lastProgressAt,
+      lastActivityAgo: Date.now() - this.lastActivityAt,
+      consecutiveFailures: this.consecutiveFailures
+    };
+  }
+}
+
+
+
+============================================================
+===== FILE: src/core/Lifecycle.js =====
+============================================================
+
+/**
+ * @file Lifecycle.js
+ * @description Управление жизненным циклом приложения: LOADING -> INIT -> CONNECTING -> READY -> RUNNING -> PAUSED -> STOPPING -> STOPPED -> ERROR
+ */
+
+/**
+ * @typedef {import('./EventBus.js').EventBus} EventBus
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {keyof typeof LIFECYCLE_STATES} LifecycleState
+ */
+
+export const LIFECYCLE_STATES = Object.freeze({
+  LOADING: 'LOADING',
+  INIT: 'INIT',
+  CONNECTING: 'CONNECTING',
+  READY: 'READY',
+  RUNNING: 'RUNNING',
+  PAUSED: 'PAUSED',
+  STOPPING: 'STOPPING',
+  STOPPED: 'STOPPED',
+  ERROR: 'ERROR'
+});
+
+export class Lifecycle {
+  /**
+   * @param {EventBus} [eventBus] 
+   * @param {Logger} [logger] 
+   */
+  constructor(eventBus, logger) {
+    this.eventBus = eventBus;
+    this.logger = logger;
+    /** @type {LifecycleState} */
+    this.currentState = LIFECYCLE_STATES.LOADING;
+  }
+
+  /**
+   * Получить текущее состояние
+   * @returns {LifecycleState}
+   */
+  getState() {
+    return this.currentState;
+  }
+
+  /**
+   * Перевести жизненный цикл в новое состояние
+   * @param {LifecycleState} newState 
+   */
+  transitionTo(newState) {
+    if (!Object.values(LIFECYCLE_STATES).includes(newState)) {
+      throw new Error(`Invalid lifecycle state: ${newState}`);
+    }
+
+    const previousState = this.currentState;
+    this.currentState = newState;
+
+    if (this.logger) {
+      this.logger.info(`Lifecycle transition: ${previousState} -> ${newState}`);
+    }
+
+    if (this.eventBus) {
+      this.eventBus.emitEvent('fsm.changed', { from: previousState, to: newState });
+    }
+  }
+}
+
+
+
+
+
+============================================================
+===== FILE: src/core/ServiceRegistry.js =====
+============================================================
+
+/**
+ * @file ServiceRegistry.js
+ * @description Enterprise-grade Service Registry с lifecycle management
+ * Реализует паттерн Dependency Injection с прозрачным жизненным циклом
+ */
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+/**
+ * @typedef {Object} ServiceDefinition
+ * @property {string} name
+ * @property {*} instance
+ * @property {string[]} dependencies
+ * @property {number} priority — порядок остановки (меньше = раньше)
+ * @property {boolean} initialized
+ * @property {boolean} started
+ */
+
+export class ServiceRegistry {
+  /**
+   * @param {Logger} [logger]
+   */
+  constructor(logger = undefined) {
+    this.logger = logger;
+    /** @type {Map<string, ServiceDefinition>} */
+    this._services = new Map();
+    /** @type {string[]} */
+    this._startOrder = [];
+    this._isShuttingDown = false;
+  }
+
+  /**
+   * Регистрация сервиса с метаданными
+   * @param {string} name
+   * @param {*} instance
+   * @param {{ dependencies?: string[], priority?: number }} [options]
+   */
+  register(name, instance, options = {}) {
+    if (this._services.has(name)) {
+      throw new Error(`Service '${name}' is already registered`);
+    }
+
+    this._services.set(name, {
+      name,
+      instance,
+      dependencies: options.dependencies || [],
+      priority: options.priority ?? 100,
+      initialized: false,
+      started: false
+    });
+  }
+
+  /**
+   * Получение сервиса
+   * @param {string} name
+   * @returns {*}
+   */
+  get(name) {
+    const service = this._services.get(name);
+    if (!service) {
+      throw new Error(`Service '${name}' not found in ServiceRegistry`);
+    }
+    return service.instance;
+  }
+
+  /**
+   * Проверка наличия
+   * @param {string} name
+   * @returns {boolean}
+   */
+  has(name) {
+    return this._services.has(name);
+  }
+
+  /**
+   * Безопасное получение (возвращает null если нет)
+   * @param {string} name
+   * @returns {*|null}
+   */
+  getOrNull(name) {
+    return this._services.get(name)?.instance ?? null;
+  }
+
+  /**
+   * Инициализация всех сервисов (вызов init() если есть)
+   */
+  async initAll() {
+    const sorted = this._getSortedByPriority();
+    
+    for (const service of sorted) {
+      if (service.initialized) continue;
+      
+      try {
+        if (typeof service.instance.init === 'function') {
+          await service.instance.init();
+        }
+        service.initialized = true;
+        this.logger?.debug(`Service '${service.name}' initialized`);
+      } catch (err) {
+        this.logger?.error(`Failed to initialize service '${service.name}'`, { 
+          error: err.message 
+        });
+        throw err;
+      }
+    }
+  }
+
+  /**
+   * Запуск всех сервисов (вызов start() если есть)
+   */
+  async startAll() {
+    const sorted = this._getSortedByPriority();
+    
+    for (const service of sorted) {
+      if (service.started) continue;
+      
+      try {
+        if (typeof service.instance.start === 'function') {
+          await service.instance.start();
+        }
+        service.started = true;
+        this._startOrder.push(service.name);
+        this.logger?.debug(`Service '${service.name}' started`);
+      } catch (err) {
+        this.logger?.error(`Failed to start service '${service.name}'`, { 
+          error: err.message 
+        });
+        // Не прерываем запуск остальных
+      }
+    }
+  }
+
+  /**
+   * Graceful stop всех сервисов в обратном порядке
+   */
+  async stopAll() {
+    if (this._isShuttingDown) return;
+    this._isShuttingDown = true;
+
+    // Останавливаем в обратном порядке запуска
+    const toStop = [...this._startOrder].reverse();
+    
+    for (const name of toStop) {
+      const service = this._services.get(name);
+      if (!service) continue;
+
+      try {
+        if (typeof service.instance.stop === 'function') {
+          await Promise.race([
+            service.instance.stop(),
+            this._timeout(5000, `Stop timeout for '${name}'`)
+          ]);
+        }
+        this.logger?.debug(`Service '${name}' stopped`);
+      } catch (err) {
+        this.logger?.warn(`Error stopping service '${name}'`, { 
+          error: err.message 
+        });
+      }
+    }
+
+    this._startOrder = [];
+  }
+
+  /**
+   * Получение сервисов отсортированных по приоритету
+   * @returns {ServiceDefinition[]}
+   * @private
+   */
+  _getSortedByPriority() {
+    return [...this._services.values()].sort((a, b) => a.priority - b.priority);
+  }
+
+  /**
+   * @param {number} ms
+   * @param {string} message
+   * @returns {Promise<never>}
+   * @private
+   */
+  _timeout(ms, message) {
+    return new Promise((_, reject) => setTimeout(() => reject(new Error(message)), ms));
+  }
+
+  /**
+   * Список всех зарегистрированных сервисов
+   * @returns {string[]}
+   */
+  listServices() {
+    return [...this._services.keys()];
+  }
+}
+
+
+============================================================
+===== FILE: src/core/ShutdownManager.js =====
+============================================================
+
+/**
+ * @file ShutdownManager.js
+ * @description Enterprise-grade Graceful Shutdown с таймаутами и приоритетами
+ */
+
+import { EVENTS } from '../config/constants.js';
+
+/**
+ * @typedef {import('./EventBus.js').EventBus} EventBus
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+/**
+ * @typedef {Object} ShutdownHandler
+ * @property {string} name
+ * @property {() => (Promise<void> | void)} handler
+ * @property {number} priority — меньше = раньше выполняется
+ * @property {number} timeoutMs
+ */
+
+export class ShutdownManager {
+  /**
+   * @param {EventBus} [eventBus]
+   * @param {Logger} [logger]
+   */
+  constructor(eventBus, logger) {
+    this.eventBus = eventBus;
+    this.logger = logger;
+    /** @type {ShutdownHandler[]} */
+    this._handlers = [];
+    this._isShuttingDown = false;
+    this._shutdownPromise = null;
+    this._defaultTimeoutMs = 10000;
+  }
+
+  /**
+   * Регистрирует обработчик завершения
+   * @param {() => (Promise<void> | void)} handler
+   * @param {{ name?: string, priority?: number, timeoutMs?: number }} [options]
+   */
+  registerHandler(handler, options = {}) {
+    this._handlers.push({
+      name: options.name || `handler_${this._handlers.length}`,
+      handler,
+      priority: options.priority ?? 100,
+      timeoutMs: options.timeoutMs ?? this._defaultTimeoutMs
+    });
+  }
+
+  /**
+   * Инициализирует слушатели системных сигналов
+   */
+  setupSignalHandlers() {
+    process.on('SIGINT', () => this.gracefulExit(0, 'SIGINT'));
+    process.on('SIGTERM', () => this.gracefulExit(0, 'SIGTERM'));
+
+    process.on('uncaughtException', (error) => {
+      this.logger?.fatal('Uncaught exception detected', { 
+        error: error.message, 
+        stack: error.stack 
+      });
+      this.gracefulExit(1, 'uncaughtException');
+    });
+
+    process.on('unhandledRejection', (reason, promise) => {
+      this.logger?.fatal('Unhandled promise rejection detected', { 
+        reason: String(reason),
+        stack: reason instanceof Error ? reason.stack : undefined
+      });
+      this.gracefulExit(1, 'unhandledRejection');
+    });
+  }
+
+  /**
+   * Запускает корректный выгрузочный цикл
+   * @param {number} code
+   * @param {string} reason
+   * @returns {Promise<void>}
+   */
+  async gracefulExit(code = 0, reason = 'manual') {
+    // Защита от повторного вызова
+    if (this._isShuttingDown) {
+      return this._shutdownPromise;
+    }
+    
+    this._isShuttingDown = true;
+    this._shutdownPromise = this._performShutdown(code, reason);
+    
+    return this._shutdownPromise;
+  }
+
+  /**
+   * Выполняет shutdown
+   * @param {number} code
+   * @param {string} reason
+   * @private
+   */
+  async _performShutdown(code, reason) {
+    this.logger?.info(`Initiating graceful shutdown (reason: ${reason}, code: ${code})...`);
+
+    // Эмитим событие начала shutdown
+    if (this.eventBus) {
+      try {
+        this.eventBus.emitEvent(EVENTS.APP_SHUTDOWN, { reason, code });
+      } catch (err) {
+        this.logger?.warn('Error emitting shutdown event', { error: err.message });
+      }
+    }
+
+    // Сортируем обработчики по приоритету
+    const sortedHandlers = [...this._handlers].sort((a, b) => a.priority - b.priority);
+
+    // Выполняем обработчики с таймаутами
+    for (const { name, handler, timeoutMs } of sortedHandlers) {
+      try {
+        this.logger?.debug(`Executing shutdown handler: ${name}`);
+        
+        await Promise.race([
+          handler(),
+          this._createTimeout(timeoutMs, name)
+        ]);
+        
+        this.logger?.debug(`Shutdown handler '${name}' completed`);
+      } catch (err) {
+        this.logger?.error(`Shutdown handler '${name}' failed`, { 
+          error: err.message 
+        });
+      }
+    }
+
+    this.logger?.info('Graceful shutdown completed.');
+    
+    // Даём время на flush логов
+    await this._delay(100);
+    
+    process.exit(code);
+  }
+
+  /**
+   * Создаёт promise с таймаутом
+   * @param {number} ms
+   * @param {string} handlerName
+   * @returns {Promise<never>}
+   * @private
+   */
+  _createTimeout(ms, handlerName) {
+    return new Promise((_, reject) => {
+      setTimeout(() => {
+        reject(new Error(`Shutdown handler '${handlerName}' timed out after ${ms}ms`));
+      }, ms);
+    });
+  }
+
+  /**
+   * @param {number} ms
+   * @returns {Promise<void>}
+   * @private
+   */
+  _delay(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  /**
+   * Проверка состояния
+   * @returns {boolean}
+   */
+  isShuttingDown() {
+    return this._isShuttingDown;
+  }
+}
+
+
+
+================================================================================
+END OF GROUP - Total characters: 74,377
+Estimated tokens: ~18,594
+================================================================================

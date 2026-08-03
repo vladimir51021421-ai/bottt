@@ -47,6 +47,7 @@ import { WorldStateMapper } from '../planner/WorldStateMapper.js';
 import { registerStrategicGoals } from '../planner/StrategicGoals.js';
 import { AgentLoop } from '../agent/AgentLoop.js';
 import { LLMAgent } from '../agent/LLMAgent.js';
+import { GoalExecutor } from '../agent/GoalExecutor.js';
 
 import { HomeSystem } from '../features/HomeSystem.js';
 import { AutoTrader } from '../features/AutoTrader.js';
@@ -348,6 +349,31 @@ export class BotCore {
       securityConfig
     );
     registry.register('chatCommands', this.chatCommands, { priority: 120 });
+
+    // Goal Executor - connects goal_selected events to actual actions
+    this.goalExecutor = new GoalExecutor(this.bot, {
+      eventBus,
+      logger: logger.child('GoalExecutor'),
+      farming: this.farming,
+      navigation: this.navigation,
+      mining: this.mining,
+      lumberjack: this.lumberjack,
+      inventory: this.inventory,
+      homeSystem: this.homeSystem,
+      entityTracker: this.entityTracker,
+      agentLoop: this.agentLoop
+    });
+    this.goalExecutor.bind();
+    registry.register('goalExecutor', this.goalExecutor, { priority: 121 });
+
+    // Sync AgentLoop pause/resume with FSM lifecycle
+    eventBus.onEvent('fsm.changed', ({ to }) => {
+      if (to === 'PAUSED') {
+        this.agentLoop.pause();
+      } else if (to === 'RUNNING') {
+        this.agentLoop.resume();
+      }
+    });
 
     // Autonomous toggle
     eventBus.onEvent('autonomous:toggle', (data) => {

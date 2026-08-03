@@ -1,0 +1,1270 @@
+================================================================================
+DIGITAL FARMER PROJECT - GROUP
+Generated: 2026-08-03T16:57:33.833008
+Files in this group: 6
+================================================================================
+
+📁 FILE TREE:
+----------------------------------------
+  src/humanity/HumanityLayer.js
+  src/social/EmotionalIntelligence.js
+  src/social/NaturalDialogue.js
+  src/social/PlayerReputation.js
+  src/social/SocialEngine.js
+  src/voice/VoiceCommandProcessor.js
+
+================================================================================
+📄 FILE CONTENTS:
+================================================================================
+
+
+============================================================
+===== FILE: src/humanity/HumanityLayer.js =====
+============================================================
+
+/**
+ * @file HumanityLayer.js
+ * @description Модуль имитации человеческого поведения (микрозадержки, плавный поворот головы)
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('vec3').Vec3} Vec3
+ * @typedef {Object} HumanityConfig
+ * @property {boolean} [enabled=true]
+ * @property {number} [minDelayMs=50]
+ * @property {number} [maxDelayMs=300]
+ */
+
+export class HumanityLayer {
+  /**
+   * @param {Bot} bot 
+   * @param {HumanityConfig} [config] 
+   */
+  constructor(bot, config = {}) {
+    this.bot = bot;
+    this.enabled = config.enabled ?? true;
+    this.minDelayMs = config.minDelayMs ?? 50;
+    this.maxDelayMs = config.maxDelayMs ?? 300;
+  }
+
+  /**
+   * Применяет случайную имитационную задержку
+   */
+  async applyHumanDelay() {
+    if (!this.enabled) return;
+    const delay = Math.floor(Math.random() * (this.maxDelayMs - this.minDelayMs + 1)) + this.minDelayMs;
+    await new Promise(resolve => setTimeout(resolve, delay));
+  }
+
+  /**
+   * Плавный поворот взгляда
+   * @param {Vec3} target 
+   */
+  async lookAtSmoothly(target) {
+    if (!this.bot) return;
+    await this.bot.lookAt(target, true);
+  }
+}
+
+
+
+============================================================
+===== FILE: src/social/EmotionalIntelligence.js =====
+============================================================
+
+/**
+ * @file EmotionalIntelligence.js
+ * @description Распознавание настроения игрока по тексту
+ */
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+/**
+ * Эмоциональные состояния
+ */
+const EMOTIONS = Object.freeze({
+  HAPPY: 'happy',
+  SAD: 'sad',
+  ANGRY: 'angry',
+  EXCITED: 'excited',
+  NEUTRAL: 'neutral',
+  CONFUSED: 'confused',
+  GRATEFUL: 'grateful',
+  FRUSTRATED: 'frustrated'
+});
+
+/**
+ * Паттерны для распознавания эмоций
+ */
+const EMOTION_PATTERNS = Object.freeze({
+  [EMOTIONS.HAPPY]: [
+    /спасибо/i, /круто/i, /класс/i, /отлично/i, /супер/i,
+    /😊|😄|😃|🎉|❤️|👍/, /ура/i, /здорово/i, /кайф/i
+  ],
+  [EMOTIONS.SAD]: [
+    /грустно/i, /печально/i, /жаль/i, /увы/i, /😢|😭|💔/,
+    /плохо/i, /не везёт/i, /расстроен/i
+  ],
+  [EMOTIONS.ANGRY]: [
+    /бесит/i, /злюсь/i, /ненавижу/i, /😠|😡|🤬/, /достал/i,
+    /надоело/i, /идиот/i, /тупой/i, /wtf/i, /блин/i
+  ],
+  [EMOTIONS.EXCITED]: [
+    /wow/i, /ого/i, /ничего себе/i, /😲|🤯|🔥/, /невероятно/i,
+    /потрясающе/i, /амazing/i, /awesome/i
+  ],
+  [EMOTIONS.CONFUSED]: [
+    /не понимаю/i, /что\?/i, /как\?/i, /🤔|❓/, /хм/i,
+    /странно/i, /непонятно/i, /что за/i
+  ],
+  [EMOTIONS.GRATEFUL]: [
+    /благодарю/i, /спасибо/i, /thanks/i, /thx/i, /🙏/,
+    /признателен/i, /выручил/i
+  ],
+  [EMOTIONS.FRUSTRATED]: [
+    /не работает/i, /не получается/i, /опять/i, /снова/i,
+    /😤|😩/, /задолбал/i, /глючит/i, /лагает/i
+  ]
+});
+
+/**
+ * Ответы на эмоции
+ */
+const EMOTION_RESPONSES = Object.freeze({
+  [EMOTIONS.HAPPY]: [
+    'Рад, что тебе нравится! 😊',
+    'Отлично! Я тоже доволен!',
+    'Супер! Продолжаем в том же духе!'
+  ],
+  [EMOTIONS.SAD]: [
+    'Не грусти! Всё наладится!',
+    'Держись! Я рядом, если нужна помощь.',
+    'Не переживай, всё будет хорошо!'
+  ],
+  [EMOTIONS.ANGRY]: [
+    'Понимаю, бывает. Давай разберёмся.',
+    'Спокойствие, только спокойствие.',
+    'Извини, если что-то не так. Как помочь?'
+  ],
+  [EMOTIONS.EXCITED]: [
+    'Да, это действительно круто! 🔥',
+    'Я тоже в восторге!',
+    'Невероятно, правда?!'
+  ],
+  [EMOTIONS.CONFUSED]: [
+    'Давай объясню подробнее.',
+    'Что именно непонятно?',
+    'Сейчас разберёмся вместе.'
+  ],
+  [EMOTIONS.GRATEFUL]: [
+    'Всегда рад помочь! 🙏',
+    'Не за что! Обращайся!',
+    'Пожалуйста! Это моя работа.'
+  ],
+  [EMOTIONS.FRUSTRATED]: [
+    'Понимаю, это раздражает. Давай исправим.',
+    'Не сдавайся! Попробуем по-другому.',
+    'Терпение, всё получится!'
+  ],
+  [EMOTIONS.NEUTRAL]: [
+    'Понял тебя.',
+    'Хорошо.',
+    'Ок.'
+  ]
+});
+
+export class EmotionalIntelligence {
+  /**
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   */
+  constructor(logger = undefined, eventBus = undefined) {
+    this.logger = logger;
+    this.eventBus = eventBus;
+
+    /** @type {Map<string, { emotion: string, history: Array }>} */
+    this._playerEmotions = new Map();
+  }
+
+  /**
+   * Анализ эмоции в тексте
+   * @param {string} text
+   * @returns {{ emotion: string, confidence: number }}
+   */
+  analyzeEmotion(text) {
+    const scores = {};
+    
+    // Подсчёт совпадений для каждой эмоции
+    for (const [emotion, patterns] of Object.entries(EMOTION_PATTERNS)) {
+      scores[emotion] = 0;
+      for (const pattern of patterns) {
+        if (pattern.test(text)) {
+          scores[emotion]++;
+        }
+      }
+    }
+
+    // Находим эмоцию с максимальным счётом
+    let maxEmotion = EMOTIONS.NEUTRAL;
+    let maxScore = 0;
+    
+    for (const [emotion, score] of Object.entries(scores)) {
+      if (score > maxScore) {
+        maxScore = score;
+        maxEmotion = emotion;
+      }
+    }
+
+    // Confidence = score / max possible
+    const confidence = Math.min(maxScore / 3, 1);
+
+    return { emotion: maxEmotion, confidence };
+  }
+
+  /**
+   * Обработка сообщения игрока
+   * @param {string} playerName
+   * @param {string} message
+   * @returns {{ emotion: string, response: string|null }}
+   */
+  processMessage(playerName, message) {
+    const { emotion, confidence } = this.analyzeEmotion(message);
+    
+    // Сохраняем в историю
+    let playerData = this._playerEmotions.get(playerName);
+    if (!playerData) {
+      playerData = { emotion: EMOTIONS.NEUTRAL, history: [] };
+      this._playerEmotions.set(playerName, playerData);
+    }
+    
+    playerData.emotion = emotion;
+    playerData.history.push({
+      message,
+      emotion,
+      confidence,
+      timestamp: Date.now()
+    });
+    
+    // Ограничение истории
+    if (playerData.history.length > 50) {
+      playerData.history.shift();
+    }
+
+    // Генерируем ответ если уверенность высокая
+    let response = null;
+    if (confidence > 0.3 && emotion !== EMOTIONS.NEUTRAL) {
+      const responses = EMOTION_RESPONSES[emotion];
+      response = responses[Math.floor(Math.random() * responses.length)];
+    }
+
+    this.eventBus?.emitEvent('emotion:detected', {
+      player: playerName,
+      emotion,
+      confidence
+    });
+
+    return { emotion, response };
+  }
+
+  /**
+   * Получение текущей эмоции игрока
+   * @param {string} playerName
+   * @returns {string}
+   */
+  getPlayerEmotion(playerName) {
+    return this._playerEmotions.get(playerName)?.emotion || EMOTIONS.NEUTRAL;
+  }
+
+  /**
+   * Получение истории эмоций игрока
+   * @param {string} playerName
+   * @returns {Array}
+   */
+  getEmotionHistory(playerName) {
+    return this._playerEmotions.get(playerName)?.history || [];
+  }
+
+  /**
+   * Анализ тренда настроения
+   * @param {string} playerName
+   * @returns {'improving' | 'declining' | 'stable'}
+   */
+  getMoodTrend(playerName) {
+    const history = this._playerEmotions.get(playerName)?.history || [];
+    if (history.length < 3) return 'stable';
+
+    const recent = history.slice(-5);
+    const positiveEmotions = [EMOTIONS.HAPPY, EMOTIONS.EXCITED, EMOTIONS.GRATEFUL];
+    const negativeEmotions = [EMOTIONS.SAD, EMOTIONS.ANGRY, EMOTIONS.FRUSTRATED];
+
+    let positiveCount = 0;
+    let negativeCount = 0;
+
+    for (const entry of recent) {
+      if (positiveEmotions.includes(entry.emotion)) positiveCount++;
+      if (negativeEmotions.includes(entry.emotion)) negativeCount++;
+    }
+
+    if (positiveCount > negativeCount + 1) return 'improving';
+    if (negativeCount > positiveCount + 1) return 'declining';
+    return 'stable';
+  }
+
+  /**
+   * Статистика
+   * @returns {Object}
+   */
+  getStats() {
+    const players = Array.from(this._playerEmotions.entries());
+    const emotionCounts = {};
+    
+    for (const [, data] of players) {
+      emotionCounts[data.emotion] = (emotionCounts[data.emotion] || 0) + 1;
+    }
+
+    return {
+      totalPlayers: players.length,
+      emotionDistribution: emotionCounts
+    };
+  }
+}
+
+
+============================================================
+===== FILE: src/social/NaturalDialogue.js =====
+============================================================
+
+/**
+ * @file NaturalDialogue.js
+ * @description Полноценные диалоги с игроками, запоминание контекста
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../llm/MultiAgentLLM.js').MultiAgentLLM} MultiAgentLLM
+ * @typedef {import('../memory/MemoryRAG.js').MemoryRAG} MemoryRAG
+ */
+
+/**
+ * @typedef {Object} DialogueContext
+ * @property {string} playerName
+ * @property {Array<{ role: string, content: string, timestamp: number }>} history
+ * @property {Object} playerInfo
+ * @property {string} currentTopic
+ * @property {number} lastInteraction
+ */
+
+export class NaturalDialogue {
+  /**
+   * @param {Bot} bot
+   * @param {MultiAgentLLM} llm
+   * @param {MemoryRAG} memory
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   */
+  constructor(bot, llm, memory, logger = undefined, eventBus = undefined, options = {}) {
+    this.bot = bot;
+    this.llm = llm;
+    this.memory = memory;
+    this.logger = logger;
+    this.eventBus = eventBus;
+
+    /** @type {Map<string, DialogueContext>} */
+    this._contexts = new Map();
+    this._maxHistoryLength = options.maxHistoryLength || 20;
+    this._contextTimeoutMs = options.contextTimeoutMs || 300000; // 5 минут
+
+    this._isEnabled = true;
+  }
+
+  /**
+   * Обработка входящего сообщения
+   * @param {string} playerName
+   * @param {string} message
+   * @returns {Promise<string|null>}
+   */
+  async handleMessage(playerName, message) {
+    if (!this._isEnabled) return null;
+
+    // Получаем или создаём контекст
+    let context = this._contexts.get(playerName);
+    if (!context) {
+      context = this._createContext(playerName);
+      this._contexts.set(playerName, context);
+    }
+
+    // Обновляем время последнего взаимодействия
+    context.lastInteraction = Date.now();
+
+    // Добавляем сообщение в историю
+    context.history.push({
+      role: 'user',
+      content: message,
+      timestamp: Date.now()
+    });
+
+    // Ограничение истории
+    while (context.history.length > this._maxHistoryLength) {
+      context.history.shift();
+    }
+
+    // Получаем релевантные воспоминания
+    const memories = await this.memory.recall(message, 3);
+    const memoryContext = memories.map(m => m.entry.text).join('; ');
+
+    // Формируем промпт с контекстом
+    const prompt = this._buildPrompt(context, message, memoryContext);
+
+    // Генерируем ответ
+    const response = await this.llm.chat(playerName, prompt);
+
+    // Сохраняем ответ в историю
+    context.history.push({
+      role: 'assistant',
+      content: response,
+      timestamp: Date.now()
+    });
+
+    // Сохраняем важную информацию в память
+    if (this._isImportantInfo(message)) {
+      await this.memory.remember(
+        `${playerName} сказал: ${message}`,
+        { player: playerName, type: 'dialogue' }
+      );
+    }
+
+    this.eventBus?.emitEvent('dialogue:response', { player: playerName, message, response });
+
+    return response;
+  }
+
+  /**
+   * Создание нового контекста диалога
+   * @param {string} playerName
+   * @returns {DialogueContext}
+   * @private
+   */
+  _createContext(playerName) {
+    return {
+      playerName,
+      history: [],
+      playerInfo: {
+        firstSeen: Date.now(),
+        messageCount: 0
+      },
+      currentTopic: '',
+      lastInteraction: Date.now()
+    };
+  }
+
+  /**
+   * Построение промпта с контекстом
+   * @param {DialogueContext} context
+   * @param {string} message
+   * @param {string} memoryContext
+   * @returns {string}
+   * @private
+   */
+  _buildPrompt(context, message, memoryContext) {
+    let prompt = `Ты разговариваешь с игроком ${context.playerName}.\n`;
+
+    if (memoryContext) {
+      prompt += `Ты помнишь о нём: ${memoryContext}\n`;
+    }
+
+    if (context.history.length > 1) {
+      prompt += `\nИстория разговора:\n`;
+      for (const entry of context.history.slice(-5)) {
+        prompt += `${entry.role === 'user' ? context.playerName : 'Ты'}: ${entry.content}\n`;
+      }
+    }
+
+    prompt += `\n${context.playerName}: ${message}\n\nОтветь естественно и кратко (1-2 предложения):`;
+
+    return prompt;
+  }
+
+  /**
+   * Проверка, важная ли информация
+   * @param {string} message
+   * @returns {boolean}
+   * @private
+   */
+  _isImportantInfo(message) {
+    const importantPatterns = [
+      /меня зовут/i,
+      /я живу/i,
+      /мой дом/i,
+      /запомни/i,
+      /важно/i,
+      /координаты/i,
+      /база/i
+    ];
+    return importantPatterns.some(p => p.test(message));
+  }
+
+  /**
+   * Получение контекста игрока
+   * @param {string} playerName
+   * @returns {DialogueContext|null}
+   */
+  getContext(playerName) {
+    return this._contexts.get(playerName) || null;
+  }
+
+  /**
+   * Очистка устаревших контекстов
+   */
+  cleanupContexts() {
+    const now = Date.now();
+    for (const [name, context] of this._contexts) {
+      if (now - context.lastInteraction > this._contextTimeoutMs) {
+        this._contexts.delete(name);
+      }
+    }
+  }
+
+  /**
+   * Приветствие нового игрока
+   * @param {string} playerName
+   * @returns {Promise<string>}
+   */
+  async greetPlayer(playerName) {
+    const greetings = [
+      `Привет, ${playerName}! Рад тебя видеть!`,
+      `Здравствуй, ${playerName}! Как дела?`,
+      `О, ${playerName}! Привет!`,
+      `Хей, ${playerName}! Что нового?`
+    ];
+    
+    const greeting = greetings[Math.floor(Math.random() * greetings.length)];
+    
+    // Сохраняем в память
+    await this.memory.remember(
+      `Встретил игрока ${playerName}`,
+      { player: playerName, type: 'meeting' }
+    );
+
+    return greeting;
+  }
+
+  /**
+   * Прощание с игроком
+   * @param {string} playerName
+   * @returns {string}
+   */
+  farewellPlayer(playerName) {
+    const farewells = [
+      `Пока, ${playerName}! Удачи!`,
+      `До встречи, ${playerName}!`,
+      `Увидимся, ${playerName}!`,
+      `Береги себя, ${playerName}!`
+    ];
+    
+    return farewells[Math.floor(Math.random() * farewells.length)];
+  }
+
+  /**
+   * Включение/выключение диалогов
+   * @param {boolean} enabled
+   */
+  setEnabled(enabled) {
+    this._isEnabled = enabled;
+  }
+
+  /**
+   * Статистика диалогов
+   * @returns {Object}
+   */
+  getStats() {
+    return {
+      activeContexts: this._contexts.size,
+      totalPlayers: this._contexts.size,
+      isEnabled: this._isEnabled
+    };
+  }
+}
+
+
+============================================================
+===== FILE: src/social/PlayerReputation.js =====
+============================================================
+
+/**
+ * @file PlayerReputation.js
+ * @description Система репутации игроков, чёрный список
+ */
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../memory/SQLiteMemoryStorage.js').SQLiteMemoryStorage} SQLiteMemoryStorage
+ */
+
+/**
+ * Уровни репутации
+ */
+const REPUTATION_LEVELS = Object.freeze({
+  HOSTILE: -100,
+  UNTRUSTED: -50,
+  NEUTRAL: 0,
+  FRIENDLY: 50,
+  TRUSTED: 100
+});
+
+/**
+ * Действия и их влияние на репутацию
+ */
+const REPUTATION_ACTIONS = Object.freeze({
+  // Положительные
+  GAVE_ITEM: +10,
+  HELPED_COMBAT: +15,
+  SHARED_RESOURCES: +5,
+  BUILT_TOGETHER: +10,
+  DEFENDED: +20,
+  
+  // Отрицательные
+  ATTACKED_ME: -30,
+  STOLE_ITEM: -25,
+  GRIEFED: -50,
+  BETRAYED: -40,
+  SPAMMED: -10,
+  INSULTED: -15
+});
+
+export class PlayerReputation {
+  /**
+   * @param {SQLiteMemoryStorage} storage
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   */
+  constructor(storage, logger = undefined, eventBus = undefined) {
+    this.storage = storage;
+    this.logger = logger;
+    this.eventBus = eventBus;
+
+    /** @type {Map<string, { score: number, history: Array, firstSeen: number, lastSeen: number }>} */
+    this._reputations = new Map();
+    
+    /** @type {Set<string>} */
+    this._blacklist = new Set();
+    
+    /** @type {Set<string>} */
+    this._whitelist = new Set();
+
+    this._initialized = false;
+  }
+
+  /**
+   * Инициализация — загрузка из БД
+   */
+  async init() {
+    if (this._initialized) return;
+
+    try {
+      const data = this.storage.load('player_reputations', {});
+      
+      for (const [name, rep] of Object.entries(data.reputations || {})) {
+        this._reputations.set(name, rep);
+      }
+      
+      for (const name of data.blacklist || []) {
+        this._blacklist.add(name);
+      }
+      
+      for (const name of data.whitelist || []) {
+        this._whitelist.add(name);
+      }
+
+      this._initialized = true;
+      this.logger?.info(`[Reputation] Loaded ${this._reputations.size} player reputations`);
+    } catch (err) {
+      this.logger?.warn('[Reputation] Init failed', { error: err.message });
+    }
+  }
+
+  /**
+   * Получение репутации игрока
+   * @param {string} playerName
+   * @returns {number}
+   */
+  getReputation(playerName) {
+    return this._reputations.get(playerName)?.score || REPUTATION_LEVELS.NEUTRAL;
+  }
+
+  /**
+   * Получение уровня репутации
+   * @param {string} playerName
+   * @returns {string}
+   */
+  getReputationLevel(playerName) {
+    const score = this.getReputation(playerName);
+    
+    if (score <= REPUTATION_LEVELS.HOSTILE) return 'hostile';
+    if (score <= REPUTATION_LEVELS.UNTRUSTED) return 'untrusted';
+    if (score >= REPUTATION_LEVELS.TRUSTED) return 'trusted';
+    if (score >= REPUTATION_LEVELS.FRIENDLY) return 'friendly';
+    return 'neutral';
+  }
+
+  /**
+   * Изменение репутации
+   * @param {string} playerName
+   * @param {string} action
+   * @param {string} [details]
+   */
+  async modifyReputation(playerName, action, details = '') {
+    await this.init();
+
+    const change = REPUTATION_ACTIONS[action] || 0;
+    if (change === 0) return;
+
+    let rep = this._reputations.get(playerName);
+    if (!rep) {
+      rep = { score: 0, history: [], firstSeen: Date.now(), lastSeen: Date.now() };
+      this._reputations.set(playerName, rep);
+    }
+
+    rep.score = Math.max(-100, Math.min(100, rep.score + change));
+    rep.lastSeen = Date.now();
+    rep.history.push({
+      action,
+      change,
+      details,
+      timestamp: Date.now()
+    });
+
+    // Ограничение истории
+    if (rep.history.length > 50) {
+      rep.history.shift();
+    }
+
+    // Автоматический бан при очень низкой репутации
+    if (rep.score <= REPUTATION_LEVELS.HOSTILE && !this._blacklist.has(playerName)) {
+      this.addToBlacklist(playerName, 'Automatic: hostile reputation');
+    }
+
+    this._persist();
+
+    this.logger?.info(`[Reputation] ${playerName}: ${change > 0 ? '+' : ''}${change} (${action})`);
+    this.eventBus?.emitEvent('reputation:changed', { player: playerName, change, newScore: rep.score });
+  }
+
+  /**
+   * Добавление в чёрный список
+   * @param {string} playerName
+   * @param {string} [reason]
+   */
+  addToBlacklist(playerName, reason = '') {
+    this._blacklist.add(playerName);
+    this._persist();
+    
+    this.logger?.warn(`[Reputation] ${playerName} blacklisted: ${reason}`);
+    this.eventBus?.emitEvent('reputation:blacklisted', { player: playerName, reason });
+  }
+
+  /**
+   * Удаление из чёрного списка
+   * @param {string} playerName
+   * @returns {boolean}
+   */
+  removeFromBlacklist(playerName) {
+    const removed = this._blacklist.delete(playerName);
+    if (removed) {
+      this._persist();
+      this.eventBus?.emitEvent('reputation:unblacklisted', { player: playerName });
+    }
+    return removed;
+  }
+
+  /**
+   * Проверка, в чёрном ли списке
+   * @param {string} playerName
+   * @returns {boolean}
+   */
+  isBlacklisted(playerName) {
+    return this._blacklist.has(playerName);
+  }
+
+  /**
+   * Добавление в белый список
+   * @param {string} playerName
+   */
+  addToWhitelist(playerName) {
+    this._whitelist.add(playerName);
+    this._persist();
+  }
+
+  /**
+   * Проверка, в белом ли списке
+   * @param {string} playerName
+   * @returns {boolean}
+   */
+  isWhitelisted(playerName) {
+    return this._whitelist.has(playerName);
+  }
+
+  /**
+   * Проверка, можно ли доверять игроку
+   * @param {string} playerName
+   * @returns {boolean}
+   */
+  isTrusted(playerName) {
+    if (this._blacklist.has(playerName)) return false;
+    if (this._whitelist.has(playerName)) return true;
+    return this.getReputation(playerName) >= REPUTATION_LEVELS.FRIENDLY;
+  }
+
+  /**
+   * Получение истории игрока
+   * @param {string} playerName
+   * @returns {Array}
+   */
+  getHistory(playerName) {
+    return this._reputations.get(playerName)?.history || [];
+  }
+
+  /**
+   * Персистентное сохранение
+   * @private
+   */
+  _persist() {
+    try {
+      this.storage.save('player_reputations', {
+        reputations: Object.fromEntries(this._reputations),
+        blacklist: Array.from(this._blacklist),
+        whitelist: Array.from(this._whitelist)
+      });
+    } catch (err) {
+      this.logger?.warn('[Reputation] Persist failed', { error: err.message });
+    }
+  }
+
+  /**
+   * Статистика
+   * @returns {Object}
+   */
+  getStats() {
+    const players = Array.from(this._reputations.entries());
+    
+    return {
+      totalPlayers: players.length,
+      blacklisted: this._blacklist.size,
+      whitelisted: this._whitelist.size,
+      trusted: players.filter(([_, r]) => r.score >= REPUTATION_LEVELS.TRUSTED).length,
+      hostile: players.filter(([_, r]) => r.score <= REPUTATION_LEVELS.HOSTILE).length
+    };
+  }
+}
+
+
+============================================================
+===== FILE: src/social/SocialEngine.js =====
+============================================================
+
+/**
+ * @file SocialEngine.js
+ * @description Социальное взаимодействие с игроками, обработка команд чата и репутация
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../navigation/PathfinderAdapter.js').PathfinderAdapter} PathfinderAdapter
+ * @typedef {import('../llm/LMStudioClient.js').LMStudioClient} LMStudioClient
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class SocialEngine {
+  /**
+   * @param {Bot} bot 
+   * @param {PathfinderAdapter} navigation 
+   * @param {LMStudioClient} [llmClient] 
+   * @param {Logger} [logger] 
+   */
+  constructor(bot, navigation, llmClient = undefined, logger = undefined) {
+    this.bot = bot;
+    this.navigation = navigation;
+    this.llm = llmClient;
+    this.logger = logger;
+
+    /** @type {Map<string, { reputation: number, isFollowing: boolean }>} */
+    this.playerStates = new Map();
+    this.followingPlayer = null;
+
+    this._bindChatEvents();
+  }
+
+  /**
+   * Подключение событий чата
+   * @private
+   */
+  _bindChatEvents() {
+    if (!this.bot) return;
+
+    this.bot.on('chat', (username, message) => {
+      if (username === this.bot.username) return;
+      this.handleChat(username, message);
+    });
+  }
+
+  /**
+   * Обработка сообщений игроков
+   * @param {string} username 
+   * @param {string} message 
+   */
+  async handleChat(username, message) {
+    const trimmed = message.trim();
+
+    // Парсинг базовых команд (!status, !follow, !stay, !come)
+    if (trimmed.startsWith('!')) {
+      await this.handleCommand(username, trimmed);
+      return;
+    }
+
+    // Если упоминается имя бота — генерируем ответ через LLM
+    if (this.bot.username && trimmed.toLowerCase().includes(this.bot.username.toLowerCase())) {
+      if (this.llm) {
+        const reply = await this.llm.ask(
+          `Игрок ${username} пишет: "${trimmed}". Ответь ему от лица бота.`,
+          'Ты — игрок Minecraft по имени Digital Farmer. Отвечай дружелюбно, естественно и коротко.'
+        );
+        this.bot.chat(reply);
+      }
+    }
+  }
+
+  /**
+   * Обработка текстовых команд
+   * @param {string} username 
+   * @param {string} commandStr 
+   */
+  async handleCommand(username, commandStr) {
+    const parts = commandStr.slice(1).split(/\s+/);
+    const cmd = parts[0].toLowerCase();
+
+    if (this.logger) {
+      this.logger.info(`SocialEngine: Received command "!${cmd}" from ${username}`);
+    }
+
+    switch (cmd) {
+      case 'status': {
+        const hp = this.bot.health;
+        const food = this.bot.food;
+        this.bot.chat(`[Status] HP: ${hp}/20 | Food: ${food}/20`);
+        break;
+      }
+      case 'come': {
+        const player = this.bot.players[username]?.entity;
+        if (player) {
+          this.bot.chat(`Иду к тебе, ${username}!`);
+          await this.navigation.goTo(player.position);
+        } else {
+          this.bot.chat(`Не вижу тебя, ${username}.`);
+        }
+        break;
+      }
+      case 'follow': {
+        this.followingPlayer = username;
+        this.bot.chat(`Следую за тобой, ${username}!`);
+        this._startFollowLoop(username);
+        break;
+      }
+      case 'stay':
+      case 'stop': {
+        this.followingPlayer = null;
+        this.bot.chat('Остановился.');
+        break;
+      }
+      default:
+        this.bot.chat(`Неизвестная команда: !${cmd}. Доступно: !status, !come, !follow, !stay`);
+    }
+  }
+
+  /**
+   * Цикл следования за игроком
+   * @private
+   * @param {string} username 
+   */
+  async _startFollowLoop(username) {
+    while (this.followingPlayer === username && this.bot) {
+      const player = this.bot.players[username]?.entity;
+      if (player) {
+        const dist = this.bot.entity.position.distanceTo(player.position);
+        if (dist > 3) {
+          try {
+            await this.navigation.goTo(player.position);
+          } catch {
+            // Игнорируем ошибки пути при следовании
+          }
+        }
+      }
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+
+  /**
+   * Изменение репутации игрока
+   * @param {string} username 
+   * @param {number} delta 
+   */
+  adjustReputation(username, delta) {
+    const current = this.playerStates.get(username) || { reputation: 0, isFollowing: false };
+    current.reputation += delta;
+    this.playerStates.set(username, current);
+  }
+
+  /**
+   * Получение репутации игрока
+   * @param {string} username 
+   * @returns {number}
+   */
+  getReputation(username) {
+    return this.playerStates.get(username)?.reputation || 0;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/voice/VoiceCommandProcessor.js =====
+============================================================
+
+/**
+ * @file VoiceCommandProcessor.js
+ * @description Голосовое управление через Discord (текстовая эмуляция + webhook)
+ * Поддерживает команды через Discord Bot API
+ */
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+/**
+ * Маппинг голосовых команд на события бота
+ */
+const VOICE_COMMANDS = Object.freeze({
+  // Движение
+  'come': { event: 'agent:goal_selected', data: { goal: 'follow' } },
+  'follow me': { event: 'agent:goal_selected', data: { goal: 'follow' } },
+  'go home': { event: 'home:go_request', data: {} },
+  'stop': { event: 'reflex:interrupt', data: { reason: 'voice_stop' } },
+  
+  // Действия
+  'farm': { event: 'agent:goal_selected', data: { goal: 'farm' } },
+  'mine': { event: 'agent:goal_selected', data: { goal: 'mine' } },
+  'build': { event: 'build:request', data: { type: 'house' } },
+  'sleep': { event: 'sleep:request', data: {} },
+  'eat': { event: 'survival:eat_request', data: {} },
+  
+  // Бой
+  'attack': { event: 'combat:attack_nearest', data: {} },
+  'defend': { event: 'guard:toggle', data: {} },
+  'run': { event: 'reflex:interrupt', data: { reason: 'voice_flee' } },
+  'flee': { event: 'reflex:interrupt', data: { reason: 'voice_flee' } },
+  
+  // Инвентарь
+  'deposit': { event: 'agent:goal_selected', data: { goal: 'deposit' } },
+  'drop': { event: 'inventory:drop_all', data: {} },
+  
+  // Информация
+  'status': { event: 'voice:status_request', data: {} },
+  'help': { event: 'voice:help_request', data: {} }
+});
+
+export class VoiceCommandProcessor {
+  /**
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {string} [options.discordToken]
+   * @param {string} [options.channelId]
+   * @param {string[]} [options.allowedUsers]
+   * @param {string} [options.prefix]
+   */
+  constructor(logger = undefined, eventBus = undefined, options = {}) {
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.discordToken = options.discordToken || process.env.DISCORD_BOT_TOKEN || '';
+    this.channelId = options.channelId || process.env.DISCORD_CHANNEL_ID || '';
+    this.allowedUsers = options.allowedUsers || [];
+    this.prefix = options.prefix || '!';
+
+    this._enabled = false;
+    this._pollInterval = null;
+    this._lastMessageId = null;
+  }
+
+  /**
+   * Запуск обработки голосовых команд
+   */
+  start() {
+    if (!this.discordToken || !this.channelId) {
+      this.logger?.warn('[Voice] Discord token or channel ID not configured');
+      return;
+    }
+
+    this._enabled = true;
+    this.logger?.info('[Voice] Voice command processor started');
+
+    // Polling для новых сообщений (в реальном проекте — WebSocket)
+    this._pollInterval = setInterval(() => this._pollMessages(), 3000);
+    if (typeof this._pollInterval.unref === 'function') this._pollInterval.unref();
+  }
+
+  /**
+   * Остановка
+   */
+  stop() {
+    this._enabled = false;
+    if (this._pollInterval) {
+      clearInterval(this._pollInterval);
+      this._pollInterval = null;
+    }
+    this.logger?.info('[Voice] Stopped');
+  }
+
+  /**
+   * Polling новых сообщений из Discord
+   * @private
+   */
+  async _pollMessages() {
+    if (!this._enabled) return;
+
+    try {
+      const url = `https://discord.com/api/v10/channels/${this.channelId}/messages?limit=5`;
+      const response = await fetch(url, {
+        headers: {
+          'Authorization': `Bot ${this.discordToken}`,
+          'Content-Type': 'application/json'
+        }
+      });
+
+      if (!response.ok) return;
+
+      const messages = await response.json();
+      
+      for (const msg of messages.reverse()) {
+        // Пропускаем уже обработанные
+        if (this._lastMessageId && msg.id <= this._lastMessageId) continue;
+        this._lastMessageId = msg.id;
+
+        // Пропускаем ботов
+        if (msg.author?.bot) continue;
+
+        // Проверка разрешённых пользователей
+        if (this.allowedUsers.length > 0 && !this.allowedUsers.includes(msg.author?.username)) {
+          continue;
+        }
+
+        // Обработка команды
+        if (msg.content?.startsWith(this.prefix)) {
+          this._processCommand(msg.content.slice(this.prefix.length), msg.author?.username);
+        }
+      }
+    } catch (err) {
+      this.logger?.debug('[Voice] Poll error', { error: err.message });
+    }
+  }
+
+  /**
+   * Обработка текстовой команды (эмуляция голосовой)
+   * @param {string} text
+   * @param {string} [username]
+   * @private
+   */
+  _processCommand(text, username = 'unknown') {
+    const normalized = text.toLowerCase().trim();
+    
+    this.logger?.info(`[Voice] Command from ${username}: "${normalized}"`);
+
+    // Прямое совпадение
+    if (VOICE_COMMANDS[normalized]) {
+      const cmd = VOICE_COMMANDS[normalized];
+      this.eventBus?.emitEvent(cmd.event, { ...cmd.data, source: 'voice', user: username });
+      this._sendConfirmation(username, normalized);
+      return;
+    }
+
+    // Частичное совпадение
+    for (const [phrase, cmd] of Object.entries(VOICE_COMMANDS)) {
+      if (normalized.includes(phrase)) {
+        this.eventBus?.emitEvent(cmd.event, { ...cmd.data, source: 'voice', user: username });
+        this._sendConfirmation(username, phrase);
+        return;
+      }
+    }
+
+    // Команда с параметром (например, "goto 100 64 200")
+    const gotoMatch = normalized.match(/^goto\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)$/);
+    if (gotoMatch) {
+      const [, x, y, z] = gotoMatch;
+      this.eventBus?.emitEvent('agent:goal_selected', {
+        goal: 'goto',
+        target: { x: parseInt(x), y: parseInt(y), z: parseInt(z) },
+        source: 'voice',
+        user: username
+      });
+      this._sendConfirmation(username, `goto ${x} ${y} ${z}`);
+      return;
+    }
+
+    this.logger?.debug(`[Voice] Unknown command: "${normalized}"`);
+  }
+
+  /**
+   * Отправка подтверждения в Discord
+   * @param {string} username
+   * @param {string} command
+   * @private
+   */
+  async _sendConfirmation(username, command) {
+    if (!this.discordToken || !this.channelId) return;
+
+    try {
+      const url = `https://discord.com/api/v10/channels/${this.channelId}/messages`;
+      await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bot ${this.discordToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          content: `✅ @${username} Executing: **${command}**`
+        })
+      });
+    } catch (err) {
+      this.logger?.debug('[Voice] Confirmation failed', { error: err.message });
+    }
+  }
+
+  /**
+   * Ручная обработка команды (для тестирования)
+   * @param {string} text
+   * @param {string} [username]
+   */
+  processText(text, username = 'test') {
+    this._processCommand(text, username);
+  }
+
+  /**
+   * Список доступных команд
+   * @returns {string[]}
+   */
+  getAvailableCommands() {
+    return Object.keys(VOICE_COMMANDS);
+  }
+}
+
+
+================================================================================
+END OF GROUP - Total characters: 32,167
+Estimated tokens: ~8,041
+================================================================================

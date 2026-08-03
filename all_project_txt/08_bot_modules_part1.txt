@@ -1,0 +1,826 @@
+================================================================================
+DIGITAL FARMER PROJECT - GROUP
+Generated: 2026-08-03T16:57:33.849379
+Files in this group: 4
+================================================================================
+
+📁 FILE TREE:
+----------------------------------------
+  src/bot/CaptchaSolver.js
+  src/bot/Client.js
+  src/bot/Events.js
+  src/bot/Reconnect.js
+
+================================================================================
+📄 FILE CONTENTS:
+================================================================================
+
+
+============================================================
+===== FILE: src/bot/CaptchaSolver.js =====
+============================================================
+
+/**
+ * @file CaptchaSolver.js
+ * @description Продвинутый решатель капч — текстовые, математические, через LLM
+ */
+
+import { UniversalLLMClient } from '../llm/UniversalLLMClient.js';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class CaptchaSolver {
+  /**
+   * @param {Bot} bot 
+   * @param {Logger} logger 
+   */
+  constructor(bot, logger) {
+    this.bot = bot;
+    this.logger = logger;
+    this.llm = new UniversalLLMClient({}, logger);
+    this.solvedCount = 0;
+    this.failedCount = 0;
+  }
+
+  /**
+   * Главный метод — пытается решить капчу из текста
+   * @param {string} text 
+   * @returns {Promise<boolean>} true если капча была решена
+   */
+  async trySolve(text) {
+    // 1. Простой код (4-8 символов)
+    if (await this._solveSimpleCode(text)) return true;
+    
+    // 2. Математическая капча
+    if (await this._solveMathCaptcha(text)) return true;
+    
+    // 3. Капча через LLM (для сложных случаев)
+    if (await this._solveWithLLM(text)) return true;
+    
+    return false;
+  }
+
+  /**
+   * Решает простую текстовую капчу (код из цифр/букв)
+   * @param {string} text 
+   * @returns {Promise<boolean>}
+   * @private
+   */
+  async _solveSimpleCode(text) {
+    // Паттерны: "введите код 1234", "captcha: abcd", "напишите 5678"
+    const patterns = [
+      /(?:введите|напишите|type|enter|code|код|captcha|капча)\s*[:\-]?\s*["']?([a-zA-Z0-9]{3,8})["']?/i,
+      /["']([a-zA-Z0-9]{4,8})["']\s*(?:в чат|in chat)/i,
+      /(?:код|code)\s*[=:]\s*([a-zA-Z0-9]{3,8})/i
+    ];
+
+    for (const pattern of patterns) {
+      const match = text.match(pattern);
+      if (match && match[1]) {
+        const code = match[1];
+        // Проверяем, что это похоже на капчу, а не на обычное слово
+        if (this._looksLikeCaptcha(code)) {
+          this.logger.info(`[CaptchaSolver] Detected code captcha: ${code}`);
+          await this._sendAnswer(code);
+          this.solvedCount++;
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Проверяет, похожа ли строка на капчу
+   * @param {string} str 
+   * @returns {boolean}
+   * @private
+   */
+  _looksLikeCaptcha(str) {
+    // Капча обычно: 4-8 символов, содержит цифры или смешанный регистр
+    if (str.length < 3 || str.length > 10) return false;
+    
+    const hasDigit = /\d/.test(str);
+    const hasMixedCase = /[a-z]/.test(str) && /[A-Z]/.test(str);
+    const isAllNumbers = /^\d+$/.test(str);
+    
+    return hasDigit || hasMixedCase || isAllNumbers;
+  }
+
+  /**
+   * Решает математическую капчу
+   * @param {string} text 
+   * @returns {Promise<boolean>}
+   * @private
+   */
+  async _solveMathCaptcha(text) {
+    // Паттерны: "решите 5 + 3", "сколько будет 10 - 4", "what is 7 * 2"
+    const patterns = [
+      /(?:решите|сколько будет|вычислите|solve|what is|calculate)\s*[:\-]?\s*(\d+)\s*([+\-×x*÷\/])\s*(\d+)/i,
+      /(\d+)\s*([+\-×x*÷\/])\s*(\d+)\s*=\s*\?/i
+    ];
+
+    for (const pattern of patterns) {
+      const match = text.match(pattern);
+      if (match) {
+        const a = parseInt(match[1], 10);
+        const op = match[2];
+        const b = parseInt(match[3], 10);
+        
+        let result;
+        switch (op) {
+          case '+': result = a + b; break;
+          case '-': result = a - b; break;
+          case '*': case '×': case 'x': result = a * b; break;
+          case '/': case '÷': result = Math.floor(a / b); break;
+          default: continue;
+        }
+
+        this.logger.info(`[CaptchaSolver] Solved math captcha: ${a} ${op} ${b} = ${result}`);
+        await this._sendAnswer(String(result));
+        this.solvedCount++;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Решает капчу через LLM (для сложных/нестандартных случаев)
+   * @param {string} text 
+   * @returns {Promise<boolean>}
+   * @private
+   */
+  async _solveWithLLM(text) {
+    // Проверяем, похоже ли сообщение на капчу
+    const captchaKeywords = ['captcha', 'капча', 'проверка', 'verify', 'бот', 'robot', 'человек', 'human'];
+    const isCaptcha = captchaKeywords.some(kw => text.toLowerCase().includes(kw));
+    
+    if (!isCaptcha) return false;
+
+    this.logger.info('[CaptchaSolver] Attempting LLM captcha solve...');
+    
+    const prompt = `Сервер Minecraft прислал сообщение с капчей. Извлеки ответ.
+
+Сообщение сервера: "${text}"
+
+ПРАВИЛА:
+1. Если это математический пример — реши его
+2. Если просят ввести код — извлеки код
+3. Если просят написать слово — напиши слово
+4. Ответь ТОЛЬКО ответом, без пояснений
+5. Если не понимаешь — ответь "UNKNOWN"
+
+Ответ:`;
+
+    try {
+      const response = await this.llm.ask(prompt, 'Ты — решатель капч. Отвечай только ответом.');
+      const answer = response.trim();
+      
+      if (answer && answer !== 'UNKNOWN' && answer.length < 50) {
+        this.logger.info(`[CaptchaSolver] LLM solved captcha: ${answer}`);
+        await this._sendAnswer(answer);
+        this.solvedCount++;
+        return true;
+      }
+    } catch (err) {
+      this.logger.warn('[CaptchaSolver] LLM captcha solve failed', { error: err.message });
+    }
+    
+    this.failedCount++;
+    return false;
+  }
+
+  /**
+   * Отправляет ответ в чат с задержкой (имитация человека)
+   * @param {string} answer 
+   * @private
+   */
+  async _sendAnswer(answer) {
+    // Случайная задержка 0.5-2 секунды (как человек)
+    const delay = 500 + Math.random() * 1500;
+    
+    await new Promise(resolve => setTimeout(resolve, delay));
+    
+    if (this.bot) {
+      this.bot.chat(answer);
+    }
+  }
+
+  /**
+   * Обрабатывает капчу-картинку (если сервер прислал карту с изображением)
+   * Требует LLM с поддержкой Vision (например, LLaVA через LM Studio)
+   * @param {Buffer} imageBuffer 
+   * @returns {Promise<string|null>}
+   */
+  async solveImageCaptcha(imageBuffer) {
+    this.logger.info('[CaptchaSolver] Attempting to solve image captcha with Vision LLM...');
+    
+    // Конвертируем буфер в base64 для отправки в Vision API
+    const base64Image = imageBuffer.toString('base64');
+    
+    try {
+      // Используем UniversalLLMClient с поддержкой vision через LM Studio (LLaVA / Qwen-VL)
+      const visionPrompt = `This is a Minecraft server captcha image. Please read and return ONLY the text or answer shown in the image. If it's a math problem, solve it. Return only the answer, nothing else.`;
+      
+      // LM Studio с vision-моделью поддерживает передачу изображений
+      const response = await this.llm.askWithVision(visionPrompt, 'You are a captcha solver. Return only the exact text or answer from the image.', base64Image);
+      
+      if (response && !response.startsWith('[LLM Error]') && response.length < 50) {
+        this.logger.info(`[CaptchaSolver] Image captcha solved: ${response}`);
+        await this._sendAnswer(response);
+        this.solvedCount++;
+        return response;
+      }
+      
+      this.failedCount++;
+      this.logger.warn('[CaptchaSolver] Vision LLM returned invalid response');
+      return null;
+    } catch (err) {
+      this.logger.error('[CaptchaSolver] Image captcha solve failed', { error: err.message });
+      this.failedCount++;
+      return null;
+    }
+  }
+
+  /**
+   * Статистика решателя
+   * @returns {Object}
+   */
+  getStats() {
+    return {
+      solved: this.solvedCount,
+      failed: this.failedCount,
+      successRate: this.solvedCount + this.failedCount > 0 
+        ? (this.solvedCount / (this.solvedCount + this.failedCount) * 100).toFixed(1) + '%'
+        : 'N/A'
+    };
+  }
+}
+
+
+============================================================
+===== FILE: src/bot/Client.js =====
+============================================================
+
+/**
+ * @file Client.js
+ * @description Создание экземпляра mineflayer бота с защитой от race conditions
+ */
+
+import mineflayer from 'mineflayer';
+import pathfinderPkg from 'mineflayer-pathfinder';
+import { TIMEOUTS } from '../config/constants.js';
+
+const { pathfinder } = pathfinderPkg;
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('mineflayer').BotOptions} BotOptions
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+export class BotClient {
+  /**
+   * @param {BotOptions} config
+   * @param {Logger} logger
+   * @param {EventBus} eventBus
+   */
+  constructor(config, logger, eventBus) {
+    this.config = config;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    
+    /** @type {Bot | null} */
+    this.bot = null;
+    this.isConnected = false;
+    this._isConnecting = false;
+    this._connectionPromise = null;
+    this._reconnectAttempts = 0;
+    this._maxReconnectAttempts = TIMEOUTS.RECONNECT_MAX_ATTEMPTS || 10;
+    this._reconnectTimer = null;
+    this._isShuttingDown = false;
+  }
+
+  /**
+   * Подключение к серверу Minecraft
+   * Защищено от race conditions — только одно подключение одновременно
+   * @returns {Promise<Bot>}
+   */
+  async connect() {
+    // Защита от параллельных подключений
+    if (this._isConnecting && this._connectionPromise) {
+      this.logger?.debug('[BotClient] Connection already in progress, waiting...');
+      return this._connectionPromise;
+    }
+
+    if (this.isConnected && this.bot) {
+      this.logger?.debug('[BotClient] Already connected');
+      return this.bot;
+    }
+
+    this._isConnecting = true;
+    this._connectionPromise = this._doConnect();
+    
+    try {
+      const bot = await this._connectionPromise;
+      this._reconnectAttempts = 0;
+      return bot;
+    } finally {
+      this._isConnecting = false;
+      this._connectionPromise = null;
+    }
+  }
+
+  /**
+   * Внутренний метод подключения
+   * @returns {Promise<Bot>}
+   * @private
+   */
+  _doConnect() {
+    return new Promise((resolve, reject) => {
+      const timeoutMs = TIMEOUTS.CONNECTION_TIMEOUT_MS || 30000;
+      let timeoutId = null;
+      let resolved = false;
+
+      const cleanup = () => {
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+      };
+
+      try {
+        const botOptions = {
+          username: this.config.username,
+          host: this.config.host,
+          port: this.config.port,
+          auth: /** @type {any} */ (this.config.auth || 'offline'),
+          version: /** @type {any} */ (this.config.version ?? false),
+          hideErrors: false
+        };
+
+        this.logger?.info(`[BotClient] Connecting to ${botOptions.host}:${botOptions.port}...`);
+        
+        // Очищаем старый инстанс если есть
+        if (this.bot) {
+          try {
+            this.bot.quit();
+          } catch (e) {
+            // Игнорируем ошибки при закрытии старого соединения
+          }
+          this.bot = null;
+        }
+
+        this.bot = mineflayer.createBot(botOptions);
+        this.bot.loadPlugin(pathfinder);
+
+        // Таймаут подключения
+        timeoutId = setTimeout(() => {
+          if (!resolved) {
+            resolved = true;
+            cleanup();
+            const err = new Error(`Connection timeout (${timeoutMs}ms)`);
+            this.logger?.error('[BotClient] ' + err.message);
+            this._cleanupBot();
+            reject(err);
+          }
+        }, timeoutMs);
+
+        // Успешный спавн
+        this.bot.once('spawn', () => {
+          if (resolved) return;
+          resolved = true;
+          cleanup();
+          
+          this.isConnected = true;
+          this.logger?.info(`[BotClient] Bot spawned as ${this.bot.username}`);
+          
+          // Обработчик отключения — НЕ создаём здесь reconnect
+          // Это делает ReconnectStrategy через EventBus
+          this.bot.once('end', (reason) => {
+            this.isConnected = false;
+            this.logger?.warn(`[BotClient] Connection ended: ${reason}`);
+            // НЕ вызываем connect() здесь — это делает ReconnectStrategy
+          });
+
+          resolve(this.bot);
+        });
+
+        // Ошибка подключения
+        this.bot.once('error', (err) => {
+          if (resolved) return;
+          resolved = true;
+          cleanup();
+          
+          this.logger?.error('[BotClient] Connection error', { error: err.message });
+          this._cleanupBot();
+          reject(err);
+        });
+
+      } catch (error) {
+        resolved = true;
+        cleanup();
+        this.logger?.error('[BotClient] Failed to create bot instance', { 
+          error: error.message 
+        });
+        reject(error);
+      }
+    });
+  }
+
+  /**
+   * Очистка ресурсов бота
+   * @private
+   */
+  _cleanupBot() {
+    if (this.bot) {
+      try {
+        this.bot.removeAllListeners();
+        this.bot.quit();
+      } catch (e) {
+        // Игнорируем
+      }
+      this.bot = null;
+    }
+    this.isConnected = false;
+  }
+
+  /**
+   * Попытка переподключения с exponential backoff
+   * @returns {Promise<Bot|null>}
+   */
+  async reconnect() {
+    if (this._isShuttingDown) {
+      this.logger?.info('[BotClient] Shutdown in progress, skipping reconnect');
+      return null;
+    }
+
+    if (this._reconnectAttempts >= this._maxReconnectAttempts) {
+      this.logger?.error('[BotClient] Max reconnect attempts reached');
+      return null;
+    }
+
+    this._reconnectAttempts++;
+    const delay = Math.min(
+      (TIMEOUTS.RECONNECT_BASE_DELAY_MS || 5000) * Math.pow(2, this._reconnectAttempts - 1),
+      TIMEOUTS.RECONNECT_MAX_DELAY_MS || 60000
+    );
+
+    this.logger?.info(`[BotClient] Reconnecting in ${delay}ms (attempt ${this._reconnectAttempts}/${this._maxReconnectAttempts})...`);
+
+    return new Promise((resolve) => {
+      this._reconnectTimer = setTimeout(async () => {
+        try {
+          const bot = await this.connect();
+          resolve(bot);
+        } catch (err) {
+          this.logger?.error('[BotClient] Reconnect failed', { error: err.message });
+          resolve(null);
+        }
+      }, delay);
+    });
+  }
+
+  /**
+   * Закрытие соединения
+   */
+  disconnect() {
+    this._isShuttingDown = true;
+    
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+
+    if (this.bot) {
+      this.logger?.info('[BotClient] Disconnecting bot...');
+      try {
+        this.bot.quit();
+      } catch (e) {
+        // Игнорируем ошибки при отключении
+      }
+      this.bot = null;
+    }
+    
+    this.isConnected = false;
+    this._isConnecting = false;
+  }
+
+  /**
+   * @returns {Bot | null}
+   */
+  getBot() {
+    return this.bot;
+  }
+
+  /**
+   * Сброс счётчика переподключений
+   */
+  resetReconnectAttempts() {
+    this._reconnectAttempts = 0;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/bot/Events.js =====
+============================================================
+
+/**
+ * @file Events.js
+ * @description Маппинг внутренних событий Mineflayer на EventBus + авто-авторизация + капчи
+ */
+
+import { EVENTS } from '../config/constants.js';
+import { CaptchaSolver } from './CaptchaSolver.js';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+export class BotEvents {
+  /**
+   * @param {Bot} bot 
+   * @param {EventBus} eventBus 
+   * @param {Logger} logger 
+   */
+  constructor(bot, eventBus, logger) {
+    this.bot = bot;
+    this.eventBus = eventBus;
+    this.logger = logger;
+    this.captchaSolver = new CaptchaSolver(bot, logger);
+    this._authAttempts = 0;
+    this._maxAuthAttempts = 3;
+    this._isAuthed = false;
+  }
+
+  /**
+   * Обработка авто-авторизации и капч
+   * @param {string} text 
+   * @private
+   */
+  async _handleServerMessage(text) {
+    const password = process.env.BOT_PASSWORD;
+
+    // Если уже авторизованы — только решаем капчи
+    if (this._isAuthed) {
+      await this.captchaSolver.trySolve(text);
+      return;
+    }
+
+    // Авто-логин/регистрация с человеческими задержками
+    if (password && this._authAttempts < this._maxAuthAttempts) {
+      const needsRegister = /(\/register|зарегистрируйтесь|зарегистрируйся|регистрация)/i.test(text);
+      const needsLogin = /(\/login|авторизуйтесь|войдите|введите пароль|логин)/i.test(text);
+      
+      if (needsRegister) {
+        this._authAttempts++;
+        this.logger.info('[Auth] Server asks for registration');
+        setTimeout(() => {
+          this.bot.chat(`/register ${password} ${password}`);
+          this._isAuthed = true;
+          this.logger.info('[Auth] Registration command sent');
+        }, 800 + Math.random() * 1200);
+        return;
+      }
+      
+      if (needsLogin) {
+        this._authAttempts++;
+        this.logger.info('[Auth] Server asks for login');
+        setTimeout(() => {
+          this.bot.chat(`/login ${password}`);
+          this._isAuthed = true;
+          this.logger.info('[Auth] Login command sent');
+        }, 800 + Math.random() * 1200);
+        return;
+      }
+    }
+
+    // Решение капч через умный CaptchaSolver (regex + LLM)
+    await this.captchaSolver.trySolve(text);
+  }
+
+  /**
+   * Регистрирует слушатели событий Mineflayer
+   */
+  bind() {
+    this.bot.on('login', () => {
+      this.logger.info('Bot logged in');
+      this.eventBus.emitEvent(EVENTS.BOT_LOGIN);
+    });
+
+    this.bot.on('spawn', () => {
+      this.logger.info('Bot spawned');
+      this.eventBus.emitEvent(EVENTS.BOT_SPAWN, { position: this.bot.entity.position });
+
+      // Проактивная авторизация при спавне
+      const password = process.env.BOT_PASSWORD;
+      if (password && !this._isAuthed) {
+        setTimeout(() => {
+          if (!this._isAuthed) {
+            this.logger.info('[Auth] Proactive login attempt');
+            this.bot.chat(`/login ${password}`);
+            this._isAuthed = true;
+          }
+        }, 2000);
+      }
+    });
+
+    this.bot.on('message', (jsonMsg) => {
+      this._handleServerMessage(jsonMsg.toString().trim());
+    });
+
+    this.bot.on('kicked', (reason) => {
+      this.logger.warn('Bot kicked from server', { reason: String(reason) });
+      this._isAuthed = false;
+      this._authAttempts = 0;
+      this.eventBus.emitEvent(EVENTS.BOT_KICKED, { reason: String(reason) });
+    });
+
+    this.bot.on('death', () => {
+      this.logger.warn('Bot died');
+      this.eventBus.emitEvent(EVENTS.BOT_DEATH);
+    });
+
+    this.bot.on('respawn', () => {
+      this.logger.info('Bot respawned');
+      this.eventBus.emitEvent(EVENTS.BOT_RESPAWN);
+    });
+
+    this.bot.on('end', (reason) => {
+      this.logger.warn('Bot connection ended', { reason });
+      this._isAuthed = false;
+      this._authAttempts = 0;
+      this.eventBus.emitEvent(EVENTS.BOT_DISCONNECT, { reason });
+    });
+  }
+}
+
+
+
+============================================================
+===== FILE: src/bot/Reconnect.js =====
+============================================================
+
+/**
+ * @file Reconnect.js
+ * @description Стратегия переподключения с exponential backoff и защитой от зомби
+ */
+
+import { TIMEOUTS } from '../config/constants.js';
+
+/**
+ * @typedef {import('../core/ShutdownManager.js').ShutdownManager} ShutdownManager
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('./Client.js').BotClient} BotClient
+ */
+
+export class ReconnectStrategy {
+  /**
+   * @param {ShutdownManager} shutdownManager
+   * @param {Logger} logger
+   * @param {BotClient} [botClient]
+   */
+  constructor(shutdownManager, logger, botClient = null) {
+    this.shutdownManager = shutdownManager;
+    this.logger = logger;
+    this.botClient = botClient;
+    
+    this._isReconnecting = false;
+    this._reconnectAttempts = 0;
+    this._maxAttempts = TIMEOUTS.RECONNECT_MAX_ATTEMPTS || 10;
+    this._baseDelayMs = TIMEOUTS.RECONNECT_BASE_DELAY_MS || 5000;
+    this._maxDelayMs = TIMEOUTS.RECONNECT_MAX_DELAY_MS || 60000;
+    this._reconnectTimer = null;
+  }
+
+  /**
+   * Устанавливает BotClient для переподключения
+   * @param {BotClient} client
+   */
+  setBotClient(client) {
+    this.botClient = client;
+  }
+
+  /**
+   * Вызывается при дисконнекте/кике
+   * @param {string} reason 
+   */
+  async handleDisconnect(reason) {
+    if (this._isReconnecting) {
+      this.logger?.debug('[Reconnect] Already reconnecting, skipping...');
+      return;
+    }
+
+    if (this.shutdownManager.isShuttingDown()) {
+      this.logger?.info('[Reconnect] Shutdown in progress, not reconnecting');
+      return;
+    }
+
+    this.logger?.warn(`[Reconnect] Disconnect detected: ${reason}`);
+    
+    // Если есть BotClient — пытаемся переподключиться
+    if (this.botClient) {
+      await this._attemptReconnect();
+    } else {
+      // Иначе — graceful restart процесса
+      this.logger?.warn('[Reconnect] No BotClient available, requesting restart...');
+      await this.shutdownManager.gracefulExit(1, `reconnect:${reason}`);
+    }
+  }
+
+  /**
+   * Попытка переподключения с exponential backoff
+   * @private
+   */
+  async _attemptReconnect() {
+    if (this._isReconnecting) return;
+    this._isReconnecting = true;
+
+    while (this._reconnectAttempts < this._maxAttempts) {
+      if (this.shutdownManager.isShuttingDown()) {
+        this._isReconnecting = false;
+        return;
+      }
+
+      this._reconnectAttempts++;
+      const delay = Math.min(
+        this._baseDelayMs * Math.pow(2, this._reconnectAttempts - 1),
+        this._maxDelayMs
+      );
+
+      this.logger?.info(`[Reconnect] Attempt ${this._reconnectAttempts}/${this._maxAttempts} in ${delay}ms...`);
+
+      await this._delay(delay);
+
+      try {
+        const bot = await this.botClient.connect();
+        if (bot) {
+          this.logger?.info('[Reconnect] Successfully reconnected!');
+          this._reconnectAttempts = 0;
+          this._isReconnecting = false;
+          return;
+        }
+      } catch (err) {
+        this.logger?.error(`[Reconnect] Attempt ${this._reconnectAttempts} failed`, { 
+          error: err.message 
+        });
+      }
+    }
+
+    // Все попытки исчерпаны
+    this.logger?.error('[Reconnect] Max attempts reached, requesting restart...');
+    this._isReconnecting = false;
+    await this.shutdownManager.gracefulExit(1, 'reconnect_max_attempts');
+  }
+
+  /**
+   * Отмена переподключения
+   */
+  cancel() {
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    this._isReconnecting = false;
+    this._reconnectAttempts = 0;
+  }
+
+  /**
+   * @param {number} ms
+   * @returns {Promise<void>}
+   * @private
+   */
+  _delay(ms) {
+    return new Promise(resolve => {
+      this._reconnectTimer = setTimeout(resolve, ms);
+    });
+  }
+
+  /**
+   * Статус
+   * @returns {Object}
+   */
+  getStatus() {
+    return {
+      isReconnecting: this._isReconnecting,
+      attempts: this._reconnectAttempts,
+      maxAttempts: this._maxAttempts
+    };
+  }
+}
+
+
+
+================================================================================
+END OF GROUP - Total characters: 22,074
+Estimated tokens: ~5,518
+================================================================================

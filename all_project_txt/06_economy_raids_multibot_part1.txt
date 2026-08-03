@@ -1,0 +1,2954 @@
+================================================================================
+DIGITAL FARMER PROJECT - GROUP
+Generated: 2026-08-03T16:57:33.836054
+Files in this group: 9
+================================================================================
+
+📁 FILE TREE:
+----------------------------------------
+  src/economy/TradingEngine.js
+  src/economy/VillagerTradingAI.js
+  src/multibot/BotLoadBalancer.js
+  src/multibot/FormationManager.js
+  src/multibot/MultiBotLauncher.js
+  src/multibot/SwarmCoordinator.js
+  src/raids/OceanMonumentRaid.js
+  src/raids/WoodlandMansionRaid.js
+  src/replay/ReplaySystem.js
+
+================================================================================
+📄 FILE CONTENTS:
+================================================================================
+
+
+============================================================
+===== FILE: src/economy/TradingEngine.js =====
+============================================================
+
+/**
+ * @file TradingEngine.js
+ * @description Система торговли с жителями (Villager Trading)
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../navigation/PathfinderAdapter.js').PathfinderAdapter} PathfinderAdapter
+ * @typedef {import('../memory/SQLiteMemoryStorage.js').SQLiteMemoryStorage} SQLiteMemoryStorage
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class TradingEngine {
+  /**
+   * @param {Bot} bot 
+   * @param {PathfinderAdapter} navigation 
+   * @param {SQLiteMemoryStorage} [storage] 
+   * @param {Logger} [logger] 
+   */
+  constructor(bot, navigation, storage = undefined, logger = undefined) {
+    this.bot = bot;
+    this.navigation = navigation;
+    this.storage = storage;
+    this.logger = logger;
+  }
+
+  /**
+   * Сканирование и получение всех доступных сделок у жителей поблизости
+   * @param {number} [radius=16] 
+   * @returns {Promise<Array<{ villagerId: number, profession?: string, trades: any[] }>>}
+   */
+  async scanVillagers(radius = 16) {
+    if (!this.bot) return [];
+
+    const villagers = Object.values(this.bot.entities).filter(e => {
+      if (!e || !e.position) return false;
+      return e.name === 'villager' && this.bot.entity.position.distanceTo(e.position) <= radius;
+    });
+
+    const results = [];
+
+    for (const villager of villagers) {
+      try {
+        await this.navigation.goTo(villager.position);
+        const merchant = await this.bot.openVillager(villager);
+        const trades = merchant.trades || [];
+        
+        results.push({
+          villagerId: villager.id,
+          trades
+        });
+
+        if (this.storage) {
+          this.storage.saveLocation({
+            id: `villager_${villager.id}`,
+            name: `Villager ${villager.id}`,
+            x: villager.position.x,
+            y: villager.position.y,
+            z: villager.position.z,
+            category: 'villager',
+            notes: `Trades count: ${trades.length}`
+          });
+        }
+
+        merchant.close();
+      } catch (err) {
+        if (this.logger) {
+          this.logger.warn(`TradingEngine: Failed to open villager ${villager.id}`);
+        }
+      }
+    }
+
+    return results;
+  }
+
+  /**
+   * Совершение конкретной сделки с жителем
+   * @param {import('prismarine-entity').Entity} villager 
+   * @param {number} tradeIndex 
+   * @param {number} [times=1] 
+   */
+  async executeTrade(villager, tradeIndex, times = 1) {
+    if (!this.bot || !villager) return;
+
+    await this.navigation.goTo(villager.position);
+    const merchant = await this.bot.openVillager(villager);
+
+    if (this.logger) {
+      this.logger.info(`TradingEngine: Executing trade #${tradeIndex} x ${times} with villager`);
+    }
+
+    await this.bot.trade(merchant, tradeIndex, times);
+    merchant.close();
+  }
+}
+
+
+
+============================================================
+===== FILE: src/economy/VillagerTradingAI.js =====
+============================================================
+
+/**
+ * @file VillagerTradingAI.js
+ * @description AI для автоматической торговли с жителями — поиск выгодных сделок
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+/**
+ * Ценность предметов в изумрудах (для оценки выгодности)
+ */
+const ITEM_VALUES = Object.freeze({
+  emerald: 1,
+  diamond: 8,
+  iron_ingot: 0.25,
+  gold_ingot: 0.5,
+  wheat: 0.05,
+  carrot: 0.05,
+  potato: 0.05,
+  bread: 0.1,
+  coal: 0.1,
+  book: 0.5,
+  paper: 0.1,
+  leather: 0.2,
+  rotten_flesh: 0.05,
+  string: 0.1,
+  feather: 0.05,
+  egg: 0.05,
+  pumpkin: 0.1,
+  melon: 0.05
+});
+
+/**
+ * Приоритетные профессии жителей
+ */
+const PROFESSION_PRIORITY = Object.freeze({
+  librarian: 10,    // Книги, зачарования
+  fletcher: 8,      // Стрелы, луки
+  armorer: 7,       // Броня
+  weaponsmith: 7,   // Оружие
+  toolsmith: 7,     // Инструменты
+  farmer: 5,        // Еда
+  cleric: 4,        // Редстоун, лазурит
+  butcher: 3,       // Мясо
+  fisherman: 2,     // Рыба
+  shepherd: 2,      // Шерсть
+  leatherworker: 2, // Кожа
+  mason: 1,         // Камень
+  nitwit: 0,        // Бесполезен
+  none: 0
+});
+
+export class VillagerTradingAI {
+  /**
+   * @param {Bot} bot
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {number} [options.searchRadius]
+   * @param {number} [options.minProfitRatio]
+   * @param {number} [options.maxTradesPerVillager]
+   */
+  constructor(bot, logger = undefined, eventBus = undefined, options = {}) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.searchRadius = options.searchRadius || 48;
+    this.minProfitRatio = options.minProfitRatio || 1.2; // Минимум 20% выгоды
+    this.maxTradesPerVillager = options.maxTradesPerVillager || 5;
+
+    /** @type {Map<number, { trades: number, lastTrade: number }>} */
+    this._villagerHistory = new Map();
+    this._isTrading = false;
+  }
+
+  /**
+   * Поиск и выполнение выгодных сделок
+   * @returns {Promise<{ traded: number, profit: number }>}
+   */
+  async findAndExecuteTrades() {
+    if (this._isTrading) return { traded: 0, profit: 0 };
+    this._isTrading = true;
+
+    let totalTraded = 0;
+    let totalProfit = 0;
+
+    try {
+      const villagers = this._findVillagers();
+      
+      // Сортируем по приоритету профессии
+      const sorted = villagers.sort((a, b) => {
+        const profA = this._getVillagerProfession(a);
+        const profB = this._getVillagerProfession(b);
+        return (PROFESSION_PRIORITY[profB] || 0) - (PROFESSION_PRIORITY[profA] || 0);
+      });
+
+      for (const villager of sorted) {
+        const result = await this._tradeWithVillager(villager);
+        totalTraded += result.traded;
+        totalProfit += result.profit;
+      }
+
+      return { traded: totalTraded, profit: totalProfit };
+    } finally {
+      this._isTrading = false;
+    }
+  }
+
+  /**
+   * Поиск жителей в радиусе
+   * @returns {Array}
+   * @private
+   */
+  _findVillagers() {
+    const pos = this.bot.entity?.position;
+    if (!pos) return [];
+
+    const villagers = [];
+    for (const entity of Object.values(this.bot.entities)) {
+      if (entity.name !== 'villager' && entity.name !== 'wandering_trader') continue;
+      
+      const dist = entity.position?.distanceTo(pos);
+      if (dist && dist <= this.searchRadius) {
+        villagers.push(entity);
+      }
+    }
+    return villagers;
+  }
+
+  /**
+   * Получение профессии жителя
+   * @param {Object} villager
+   * @returns {string}
+   * @private
+   */
+  _getVillagerProfession(villager) {
+    // Профессия определяется по metadata или villagerData
+    const data = villager.villagerData || villager.metadata;
+    if (data?.profession) return data.profession;
+    if (typeof data === 'number') {
+      const professions = ['none', 'armorer', 'butcher', 'cartographer', 'cleric', 
+                          'farmer', 'fisherman', 'fletcher', 'leatherworker', 
+                          'librarian', 'mason', 'nitwit', 'shepherd', 'toolsmith', 'weaponsmith'];
+      return professions[data] || 'none';
+    }
+    return 'none';
+  }
+
+  /**
+   * Торговля с конкретным жителем
+   * @param {Object} villager
+   * @returns {Promise<{ traded: number, profit: number }>}
+   * @private
+   */
+  async _tradeWithVillager(villager) {
+    const history = this._villagerHistory.get(villager.id) || { trades: 0, lastTrade: 0 };
+    
+    // Проверка лимита
+    if (history.trades >= this.maxTradesPerVillager) {
+      return { traded: 0, profit: 0 };
+    }
+
+    // Кулдаун 30 секунд между сделками с одним жителем
+    if (Date.now() - history.lastTrade < 30000) {
+      return { traded: 0, profit: 0 };
+    }
+
+    let traded = 0;
+    let profit = 0;
+
+    try {
+      // Подходим к жителю
+      const pathfinderPkg = await import('mineflayer-pathfinder');
+      const { goals } = pathfinderPkg.default || pathfinderPkg;
+      const goal = new goals.GoalNear(villager.position.x, villager.position.y, villager.position.z, 2);
+      await this.bot.pathfinder.goto(goal);
+
+      // Открываем торговлю
+      const tradeWindow = await this.bot.openVillager(villager);
+      const trades = tradeWindow.trades || [];
+
+      // Анализируем и сортируем сделки по выгодности
+      const analyzedTrades = trades
+        .map((trade, index) => ({
+          trade,
+          index,
+          profitRatio: this._calculateProfitRatio(trade)
+        }))
+        .filter(t => t.profitRatio >= this.minProfitRatio && this._canAfford(t.trade))
+        .sort((a, b) => b.profitRatio - a.profitRatio);
+
+      // Выполняем лучшие сделки
+      for (const { trade, index, profitRatio } of analyzedTrades.slice(0, 3)) {
+        try {
+          await this.bot.trade(tradeWindow, index);
+          traded++;
+          profit += (profitRatio - 1) * this._getTradeCost(trade);
+          
+          this.logger?.info(`[TradingAI] Traded: ${this._describeTrade(trade)} (profit: ${(profitRatio * 100 - 100).toFixed(0)}%)`);
+          this.eventBus?.emitEvent('trading:deal', {
+            villager: villager.id,
+            trade: this._describeTrade(trade),
+            profitRatio
+          });
+        } catch (err) {
+          this.logger?.warn('[TradingAI] Trade failed', { error: err.message });
+        }
+      }
+
+      tradeWindow.close();
+
+      // Обновляем историю
+      this._villagerHistory.set(villager.id, {
+        trades: history.trades + traded,
+        lastTrade: Date.now()
+      });
+
+    } catch (err) {
+      this.logger?.warn('[TradingAI] Failed to trade with villager', { error: err.message });
+    }
+
+    return { traded, profit };
+  }
+
+  /**
+   * Расчёт выгодности сделки
+   * @param {Object} trade
+   * @returns {number} Коэффициент выгоды (>1 = выгодно)
+   * @private
+   */
+  _calculateProfitRatio(trade) {
+    const inputValue = this._getItemValue(trade.inputItem1) * (trade.inputItem1?.count || 1);
+    const input2Value = trade.inputItem2 
+      ? this._getItemValue(trade.inputItem2) * (trade.inputItem2?.count || 1)
+      : 0;
+    const outputValue = this._getItemValue(trade.outputItem) * (trade.outputItem?.count || 1);
+
+    const totalInput = inputValue + input2Value;
+    if (totalInput === 0) return outputValue > 0 ? 10 : 0;
+
+    return outputValue / totalInput;
+  }
+
+  /**
+   * Стоимость сделки в "изумрудном эквиваленте"
+   * @param {Object} trade
+   * @returns {number}
+   * @private
+   */
+  _getTradeCost(trade) {
+    return this._getItemValue(trade.inputItem1) * (trade.inputItem1?.count || 1);
+  }
+
+  /**
+   * Ценность предмета
+   * @param {Object} item
+   * @returns {number}
+   * @private
+   */
+  _getItemValue(item) {
+    if (!item?.name) return 0;
+    return ITEM_VALUES[item.name] || 0.1;
+  }
+
+  /**
+   * Проверка, можем ли позволить сделку
+   * @param {Object} trade
+   * @returns {boolean}
+   * @private
+   */
+  _canAfford(trade) {
+    if (!trade.inputItem1) return false;
+
+    const item1 = this.bot.inventory.items().find(i => i.name === trade.inputItem1.name);
+    if (!item1 || item1.count < trade.inputItem1.count) return false;
+
+    if (trade.inputItem2) {
+      const item2 = this.bot.inventory.items().find(i => i.name === trade.inputItem2.name);
+      if (!item2 || item2.count < trade.inputItem2.count) return false;
+    }
+
+    return true;
+  }
+
+  /**
+   * Описание сделки
+   * @param {Object} trade
+   * @returns {string}
+   * @private
+   */
+  _describeTrade(trade) {
+    const in1 = `${trade.inputItem1?.count || 0}x ${trade.inputItem1?.name || '?'}`;
+    const in2 = trade.inputItem2 ? ` + ${trade.inputItem2.count}x ${trade.inputItem2.name}` : '';
+    const out = `${trade.outputItem?.count || 0}x ${trade.outputItem?.name || '?'}`;
+    return `${in1}${in2} → ${out}`;
+  }
+
+  /**
+   * Статистика торговли
+   * @returns {Object}
+   */
+  getStats() {
+    return {
+      villagersTraded: this._villagerHistory.size,
+      totalTrades: Array.from(this._villagerHistory.values()).reduce((a, b) => a + b.trades, 0)
+    };
+  }
+}
+
+
+============================================================
+===== FILE: src/multibot/BotLoadBalancer.js =====
+============================================================
+
+/**
+ * @file BotLoadBalancer.js
+ * @description Балансировщик нагрузки для Multi-bot системы.
+ * Распределяет задачи между ботами на основе:
+ *  - текущей загрузки CPU и памяти каждого бота
+ *  - расстояния от бота до целевой позиции задачи
+ *  - текущей занятости (есть ли активная задача)
+ *  - приоритета роли бота для данного типа задачи
+ *
+ * Стратегии балансировки:
+ *  - 'weighted'  — взвешенный выбор (CPU + память + расстояние)
+ *  - 'round-robin' — циклический перебор
+ *  - 'least-loaded' — наименее загруженный бот
+ *  - 'nearest' — ближайший к цели бот
+ */
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('./SwarmCoordinator.js').SwarmCoordinator} SwarmCoordinator
+ */
+
+/**
+ * @typedef {Object} BotMetrics
+ * @property {number} cpuUsage - загрузка CPU (0.0 - 1.0)
+ * @property {number} memoryUsage - использование памяти (0.0 - 1.0)
+ * @property {number} activeTasks - количество активных задач
+ * @property {{ x: number, y: number, z: number }|null} position - позиция бота
+ * @property {number} lastUpdated - timestamp последнего обновления метрик
+ */
+
+/**
+ * @typedef {Object} TaskRequest
+ * @property {string} taskId - уникальный ID задачи
+ * @property {string} type - тип задачи (mining, building, farming, combat, scout)
+ * @property {{ x: number, y: number, z: number }} [targetPosition] - целевая позиция
+ * @property {number} [priority] - приоритет (1-10, выше = важнее)
+ * @property {string} [preferredRole] - предпочтительная роль бота
+ * @property {number} [estimatedDuration] - ожидаемая длительность в мс
+ */
+
+/**
+ * @typedef {Object} AssignmentResult
+ * @property {boolean} success
+ * @property {string|null} botId
+ * @property {string|null} username
+ * @property {number} score
+ * @property {string} reason
+ */
+
+/** Веса для взвешенной стратегии */
+const DEFAULT_WEIGHTS = Object.freeze({
+  cpu: 0.25,
+  memory: 0.15,
+  distance: 0.30,
+  taskLoad: 0.20,
+  roleMatch: 0.10
+});
+
+/** Максимальное расстояние для нормализации (блоки) */
+const MAX_DISTANCE = 500;
+
+/** Время жизни метрик (мс) — если метрики старше, считаем бота недоступным */
+const METRICS_TTL = 30000;
+
+/** Максимальное количество одновременных задач на бота */
+const MAX_TASKS_PER_BOT = 3;
+
+/** Маппинг типов задач на предпочтительные роли */
+const TASK_ROLE_MAP = Object.freeze({
+  mining: 'miner',
+  building: 'builder',
+  farming: 'farmer',
+  combat: 'fighter',
+  scout: 'scout',
+  exploration: 'scout',
+  guard: 'fighter',
+  trade: 'farmer',
+  craft: 'builder'
+});
+
+export class BotLoadBalancer {
+  /**
+   * @param {SwarmCoordinator} swarmCoordinator
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {'weighted' | 'round-robin' | 'least-loaded' | 'nearest'} [options.strategy]
+   * @param {Object} [options.weights]
+   * @param {number} [options.maxTasksPerBot]
+   */
+  constructor(swarmCoordinator, logger = undefined, eventBus = undefined, options = {}) {
+    if (!swarmCoordinator) {
+      throw new Error('BotLoadBalancer requires a SwarmCoordinator instance');
+    }
+
+    this.swarm = swarmCoordinator;
+    this.logger = logger;
+    this.eventBus = eventBus;
+
+    this.strategy = options.strategy || 'weighted';
+    this.weights = Object.assign({}, DEFAULT_WEIGHTS, options.weights);
+    this.maxTasksPerBot = options.maxTasksPerBot || MAX_TASKS_PER_BOT;
+
+    /** @type {Map<string, BotMetrics>} botId -> метрики */
+    this.metrics = new Map();
+
+    /** @type {Map<string, string[]>} botId -> массив активных taskId */
+    this.activeTasks = new Map();
+
+    /** @type {Map<string, TaskRequest>} taskId -> задача (для отслеживания) */
+    this.taskRegistry = new Map();
+
+    /** Round-robin счётчик */
+    this._roundRobinIndex = 0;
+
+    /** Статистика балансировки */
+    this._stats = {
+      totalAssignments: 0,
+      successfulAssignments: 0,
+      failedAssignments: 0,
+      rebalances: 0
+    };
+  }
+
+  // ─── МЕТРИКИ ─────────────────────────────────────────────
+
+  /**
+   * Обновление метрик бота (вызывается периодически или по событию)
+   * @param {string} botId
+   * @param {Partial<BotMetrics>} metrics
+   */
+  updateMetrics(botId, metrics) {
+    const existing = this.metrics.get(botId) || {
+      cpuUsage: 0,
+      memoryUsage: 0,
+      activeTasks: 0,
+      position: null,
+      lastUpdated: 0
+    };
+
+    this.metrics.set(botId, {
+      ...existing,
+      ...metrics,
+      lastUpdated: Date.now()
+    });
+  }
+
+  /**
+   * Автоматический сбор метрик из bot-инстансов
+   */
+  collectMetrics() {
+    const members = this.swarm.members;
+    if (!members) return;
+
+    for (const [botId, member] of members.entries()) {
+      const bot = member.botInstance;
+      if (!bot) continue;
+
+      /** @type {Partial<BotMetrics>} */
+      const metrics = {};
+
+      // Позиция
+      if (bot.entity?.position) {
+        metrics.position = {
+          x: bot.entity.position.x,
+          y: bot.entity.position.y,
+          z: bot.entity.position.z
+        };
+      }
+
+      // CPU/память — если бот предоставляет метрики
+      if (typeof bot.getMetrics === 'function') {
+        try {
+          const botMetrics = bot.getMetrics();
+          if (botMetrics) {
+            metrics.cpuUsage = botMetrics.cpu ?? 0;
+            metrics.memoryUsage = botMetrics.memory ?? 0;
+          }
+        } catch {
+          // Игнорируем ошибки сбора метрик
+        }
+      }
+
+      // Активные задачи
+      metrics.activeTasks = (this.activeTasks.get(botId) || []).length;
+
+      this.updateMetrics(botId, metrics);
+    }
+  }
+
+  // ─── БАЛАНСИРОВКА ────────────────────────────────────────
+
+  /**
+   * Назначение задачи оптимальному боту
+   * @param {TaskRequest} task
+   * @returns {AssignmentResult}
+   */
+  assignTask(task) {
+    this._stats.totalAssignments++;
+
+    if (!task || !task.taskId) {
+      this._stats.failedAssignments++;
+      return { success: false, botId: null, username: null, score: 0, reason: 'Invalid task: missing taskId' };
+    }
+
+    // Получаем доступных ботов
+    const candidates = this._getEligibleBots(task);
+
+    if (candidates.length === 0) {
+      this._stats.failedAssignments++;
+      const reason = 'No eligible bots available';
+      if (this.logger) this.logger.warn(`[LoadBalancer] ${reason} for task "${task.taskId}"`);
+      if (this.eventBus) {
+        this.eventBus.emitEvent('loadbalancer.assignment_failed', { taskId: task.taskId, reason });
+      }
+      return { success: false, botId: null, username: null, score: 0, reason };
+    }
+
+    // Выбираем бота по стратегии
+    let selected;
+    switch (this.strategy) {
+      case 'round-robin':
+        selected = this._selectRoundRobin(candidates);
+        break;
+      case 'least-loaded':
+        selected = this._selectLeastLoaded(candidates);
+        break;
+      case 'nearest':
+        selected = this._selectNearest(candidates, task.targetPosition);
+        break;
+      case 'weighted':
+      default:
+        selected = this._selectWeighted(candidates, task);
+        break;
+    }
+
+    if (!selected) {
+      this._stats.failedAssignments++;
+      return { success: false, botId: null, username: null, score: 0, reason: 'Selection strategy returned null' };
+    }
+
+    // Регистрируем задачу
+    this._registerTask(selected.botId, task);
+
+    // Назначаем через SwarmCoordinator
+    this.swarm.assignTask(selected.botId, task.taskId);
+
+    this._stats.successfulAssignments++;
+
+    if (this.logger) {
+      this.logger.info(
+        `[LoadBalancer] Task "${task.taskId}" assigned to ${selected.username} ` +
+        `(score: ${selected.score.toFixed(3)}, strategy: ${this.strategy})`
+      );
+    }
+
+    if (this.eventBus) {
+      this.eventBus.emitEvent('loadbalancer.task_assigned', {
+        taskId: task.taskId,
+        botId: selected.botId,
+        username: selected.username,
+        score: selected.score,
+        strategy: this.strategy
+      });
+    }
+
+    return {
+      success: true,
+      botId: selected.botId,
+      username: selected.username,
+      score: selected.score,
+      reason: 'OK'
+    };
+  }
+
+  /**
+   * Назначение нескольких задач (batch)
+   * @param {TaskRequest[]} tasks
+   * @returns {AssignmentResult[]}
+   */
+  assignBatch(tasks) {
+    if (!Array.isArray(tasks)) return [];
+
+    // Сортируем по приоритету (высокий приоритет — первым)
+    const sorted = [...tasks].sort((a, b) => (b.priority || 5) - (a.priority || 5));
+
+    return sorted.map(task => this.assignTask(task));
+  }
+
+  /**
+   * Завершение задачи (освобождение слота)
+   * @param {string} botId
+   * @param {string} taskId
+   */
+  completeTask(botId, taskId) {
+    const tasks = this.activeTasks.get(botId);
+    if (tasks) {
+      const index = tasks.indexOf(taskId);
+      if (index !== -1) {
+        tasks.splice(index, 1);
+      }
+    }
+
+    this.taskRegistry.delete(taskId);
+    this.swarm.completeTask(botId);
+
+    if (this.eventBus) {
+      this.eventBus.emitEvent('loadbalancer.task_completed', { botId, taskId });
+    }
+  }
+
+  /**
+   * Перебалансировка: переназначение задач от перегруженных ботов
+   * @returns {number} количество переназначенных задач
+   */
+  rebalance() {
+    this._stats.rebalances++;
+    let reassigned = 0;
+
+    const members = this.swarm.members;
+    if (!members) return 0;
+
+    // Находим перегруженных и недогруженных
+    const overloaded = [];
+    const underloaded = [];
+
+    for (const [botId] of members.entries()) {
+      const taskCount = (this.activeTasks.get(botId) || []).length;
+      const metrics = this.metrics.get(botId);
+
+      if (taskCount >= this.maxTasksPerBot || (metrics && metrics.cpuUsage > 0.9)) {
+        overloaded.push(botId);
+      } else if (taskCount === 0) {
+        underloaded.push(botId);
+      }
+    }
+
+    // Переназначаем задачи от перегруженных к недогруженным
+    for (const overloadedId of overloaded) {
+      const tasks = this.activeTasks.get(overloadedId) || [];
+      if (tasks.length <= 1) continue;
+
+      // Берём последнюю задачу (наименее приоритетную)
+      const taskId = tasks[tasks.length - 1];
+      const task = this.taskRegistry.get(taskId);
+
+      if (!task || underloaded.length === 0) continue;
+
+      // Убираем у перегруженного
+      this.completeTask(overloadedId, taskId);
+
+      // Назначаем недогруженному
+      const targetId = underloaded[0];
+      this._registerTask(targetId, task);
+      this.swarm.assignTask(targetId, taskId);
+
+      reassigned++;
+
+      if (this.logger) {
+        this.logger.info(`[LoadBalancer] Rebalanced task "${taskId}" from ${overloadedId} to ${targetId}`);
+      }
+
+      // Обновляем списки
+      const targetTasks = (this.activeTasks.get(targetId) || []).length;
+      if (targetTasks >= this.maxTasksPerBot) {
+        underloaded.shift();
+      }
+    }
+
+    if (reassigned > 0 && this.eventBus) {
+      this.eventBus.emitEvent('loadbalancer.rebalanced', { reassigned });
+    }
+
+    return reassigned;
+  }
+
+  // ─── СТРАТЕГИИ ВЫБОРА ───────────────────────────────────
+
+  /**
+   * Взвешенный выбор: учитывает CPU, память, расстояние, загрузку, роль
+   * @private
+   * @param {Array<{ botId: string, username: string, role: string }>} candidates
+   * @param {TaskRequest} task
+   * @returns {{ botId: string, username: string, score: number }|null}
+   */
+  _selectWeighted(candidates, task) {
+    let best = null;
+    let bestScore = -1;
+
+    for (const candidate of candidates) {
+      const score = this._calculateScore(candidate.botId, candidate.role, task);
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = { ...candidate, score };
+      }
+    }
+
+    return best;
+  }
+
+  /**
+   * Round-robin: циклический перебор
+   * @private
+   * @param {Array<{ botId: string, username: string }>} candidates
+   * @returns {{ botId: string, username: string, score: number }|null}
+   */
+  _selectRoundRobin(candidates) {
+    if (candidates.length === 0) return null;
+
+    const selected = candidates[this._roundRobinIndex % candidates.length];
+    this._roundRobinIndex++;
+
+    return { ...selected, score: 1.0 };
+  }
+
+  /**
+   * Least-loaded: наименее загруженный
+   * @private
+   * @param {Array<{ botId: string, username: string }>} candidates
+   * @returns {{ botId: string, username: string, score: number }|null}
+   */
+  _selectLeastLoaded(candidates) {
+    let best = null;
+    let lowestLoad = Infinity;
+
+    for (const candidate of candidates) {
+      const taskCount = (this.activeTasks.get(candidate.botId) || []).length;
+      const metrics = this.metrics.get(candidate.botId);
+      const cpuLoad = metrics ? metrics.cpuUsage : 0;
+
+      // Комбинированная нагрузка: задачи + CPU
+      const load = taskCount * 0.6 + cpuLoad * 0.4;
+
+      if (load < lowestLoad) {
+        lowestLoad = load;
+        best = { ...candidate, score: 1.0 - Math.min(load, 1.0) };
+      }
+    }
+
+    return best;
+  }
+
+  /**
+   * Nearest: ближайший к цели
+   * @private
+   * @param {Array<{ botId: string, username: string }>} candidates
+   * @param {{ x: number, y: number, z: number }|undefined} targetPosition
+   * @returns {{ botId: string, username: string, score: number }|null}
+   */
+  _selectNearest(candidates, targetPosition) {
+    if (!targetPosition) {
+      // Без целевой позиции — fallback на least-loaded
+      return this._selectLeastLoaded(candidates);
+    }
+
+    let best = null;
+    let shortestDistance = Infinity;
+
+    for (const candidate of candidates) {
+      const metrics = this.metrics.get(candidate.botId);
+      if (!metrics?.position) continue;
+
+      const dist = this._calculateDistance(metrics.position, targetPosition);
+
+      if (dist < shortestDistance) {
+        shortestDistance = dist;
+        best = { ...candidate, score: 1.0 - Math.min(dist / MAX_DISTANCE, 1.0) };
+      }
+    }
+
+    // Если ни у кого нет позиции — fallback
+    if (!best) {
+      return this._selectLeastLoaded(candidates);
+    }
+
+    return best;
+  }
+
+  // ─── ВСПОМОГАТЕЛЬНЫЕ МЕТОДЫ ─────────────────────────────
+
+  /**
+   * Получение списка ботов, подходящих для задачи
+   * @private
+   * @param {TaskRequest} task
+   * @returns {Array<{ botId: string, username: string, role: string }>}
+   */
+  _getEligibleBots(task) {
+    const members = this.swarm.members;
+    if (!members) return [];
+
+    const now = Date.now();
+    const eligible = [];
+
+    for (const [botId, member] of members.entries()) {
+      // Проверяем, что бот жив
+      const heartbeat = this.swarm.heartbeats.get(botId);
+      if (!heartbeat || (now - heartbeat) > this.swarm.options.heartbeatTimeout) continue;
+
+      // Проверяем лимит задач
+      const taskCount = (this.activeTasks.get(botId) || []).length;
+      if (taskCount >= this.maxTasksPerBot) continue;
+
+      // Проверяем свежесть метрик
+      const metrics = this.metrics.get(botId);
+      if (metrics && (now - metrics.lastUpdated) > METRICS_TTL) {
+        // Метрики устарели — всё равно включаем, но с пониженным приоритетом
+      }
+
+      // Проверяем роль, если указана
+      if (task.preferredRole && member.role !== task.preferredRole) {
+        // Не исключаем, но снижаем score позже
+      }
+
+      eligible.push({
+        botId,
+        username: member.username,
+        role: member.role
+      });
+    }
+
+    return eligible;
+  }
+
+  /**
+   * Расчёт взвешенного score для бота
+   * @private
+   * @param {string} botId
+   * @param {string} botRole
+   * @param {TaskRequest} task
+   * @returns {number} score от 0.0 до 1.0 (выше = лучше)
+   */
+  _calculateScore(botId, botRole, task) {
+    const metrics = this.metrics.get(botId);
+    const w = this.weights;
+
+    // CPU score (инвертированный: меньше загрузка = выше score)
+    const cpuScore = metrics ? (1.0 - Math.min(metrics.cpuUsage, 1.0)) : 0.5;
+
+    // Memory score (инвертированный)
+    const memScore = metrics ? (1.0 - Math.min(metrics.memoryUsage, 1.0)) : 0.5;
+
+    // Distance score
+    let distScore = 0.5; // нейтральный, если нет данных
+    if (task.targetPosition && metrics?.position) {
+      const dist = this._calculateDistance(metrics.position, task.targetPosition);
+      distScore = 1.0 - Math.min(dist / MAX_DISTANCE, 1.0);
+    }
+
+    // Task load score (инвертированный)
+    const taskCount = (this.activeTasks.get(botId) || []).length;
+    const loadScore = 1.0 - Math.min(taskCount / this.maxTasksPerBot, 1.0);
+
+    // Role match score
+    let roleScore = 0.5; // нейтральный
+    const preferredRole = task.preferredRole || TASK_ROLE_MAP[task.type];
+    if (preferredRole) {
+      roleScore = botRole === preferredRole ? 1.0 : 0.2;
+    }
+
+    // Взвешенная сумма
+    const totalScore =
+      cpuScore * w.cpu +
+      memScore * w.memory +
+      distScore * w.distance +
+      loadScore * w.taskLoad +
+      roleScore * w.roleMatch;
+
+    return totalScore;
+  }
+
+  /**
+   * Евклидово расстояние между двумя точками
+   * @private
+   * @param {{ x: number, y: number, z: number }} a
+   * @param {{ x: number, y: number, z: number }} b
+   * @returns {number}
+   */
+  _calculateDistance(a, b) {
+    const dx = a.x - b.x;
+    const dy = a.y - b.y;
+    const dz = a.z - b.z;
+    return Math.sqrt(dx * dx + dy * dy + dz * dz);
+  }
+
+  /**
+   * Регистрация задачи за ботом
+   * @private
+   * @param {string} botId
+   * @param {TaskRequest} task
+   */
+  _registerTask(botId, task) {
+    if (!this.activeTasks.has(botId)) {
+      this.activeTasks.set(botId, []);
+    }
+    this.activeTasks.get(botId).push(task.taskId);
+    this.taskRegistry.set(task.taskId, task);
+  }
+
+  // ─── СТАТУС И СТАТИСТИКА ────────────────────────────────
+
+  /**
+   * Получение текущего состояния балансировщика
+   * @returns {Object}
+   */
+  getStatus() {
+    const botStatuses = [];
+
+    for (const [botId, metrics] of this.metrics.entries()) {
+      const member = this.swarm.members.get(botId);
+      botStatuses.push({
+        botId,
+        username: member?.username || 'unknown',
+        role: member?.role || 'unknown',
+        cpuUsage: metrics.cpuUsage,
+        memoryUsage: metrics.memoryUsage,
+        activeTasks: (this.activeTasks.get(botId) || []).length,
+        position: metrics.position,
+        metricsAge: Date.now() - metrics.lastUpdated
+      });
+    }
+
+    return {
+      strategy: this.strategy,
+      weights: this.weights,
+      maxTasksPerBot: this.maxTasksPerBot,
+      totalBots: this.swarm.members.size,
+      activeTasks: this.taskRegistry.size,
+      stats: { ...this._stats },
+      bots: botStatuses
+    };
+  }
+
+  /**
+   * Сброс статистики
+   */
+  resetStats() {
+    this._stats = {
+      totalAssignments: 0,
+      successfulAssignments: 0,
+      failedAssignments: 0,
+      rebalances: 0
+    };
+  }
+
+  /**
+   * Очистка всех данных (для shutdown)
+   */
+  destroy() {
+    this.metrics.clear();
+    this.activeTasks.clear();
+    this.taskRegistry.clear();
+    this._roundRobinIndex = 0;
+    this.resetStats();
+  }
+}
+
+
+
+============================================================
+===== FILE: src/multibot/FormationManager.js =====
+============================================================
+
+/**
+ * @file FormationManager.js
+ * @description Управление строем и групповым передвижением ботов
+ */
+
+/**
+ * @typedef {Object} MemberPos
+ * @property {string} id
+ * @property {{ x: number, y: number, z: number }} targetPos
+ */
+
+export class FormationManager {
+  /**
+   * Расчёт позиций строя относительно лидеров/ориентиров
+   * @param {string[]} botIds 
+   * @param {{ x: number, y: number, z: number }} leaderPos 
+   * @param {'line' | 'column' | 'wedge' | 'circle'} formationType 
+   * @param {number} [spacing=2] 
+   * @returns {MemberPos[]}
+   */
+  calculatePositions(botIds, leaderPos, formationType, spacing = 2) {
+    const results = [];
+
+    for (let i = 0; i < botIds.length; i++) {
+      const id = botIds[i];
+      let offset = { x: 0, y: 0, z: 0 };
+
+      switch (formationType) {
+        case 'line':
+          // По шеренге влево/вправо
+          offset.x = (i - Math.floor(botIds.length / 2)) * spacing;
+          break;
+        case 'column':
+          // По колонне назад
+          offset.z = (i + 1) * spacing;
+          break;
+        case 'wedge':
+          // Клином
+          offset.x = (i % 2 === 0 ? 1 : -1) * Math.ceil(i / 2) * spacing;
+          offset.z = Math.ceil(i / 2) * spacing;
+          break;
+        case 'circle': {
+          // Кругом
+          const angle = (i / botIds.length) * 2 * Math.PI;
+          offset.x = Math.cos(angle) * spacing * 2;
+          offset.z = Math.sin(angle) * spacing * 2;
+          break;
+        }
+      }
+
+      results.push({
+        id,
+        targetPos: {
+          x: Math.round(leaderPos.x + offset.x),
+          y: leaderPos.y,
+          z: Math.round(leaderPos.z + offset.z)
+        }
+      });
+    }
+
+    return results;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/multibot/MultiBotLauncher.js =====
+============================================================
+
+/**
+ * @file MultiBotLauncher.js
+ * @description Запуск и координация нескольких ботов через SwarmCoordinator
+ * Реализует паттерн Factory + Coordinator для multi-bot архитектуры
+ */
+
+import { SwarmCoordinator } from './SwarmCoordinator.js';
+import { BotClient } from '../bot/Client.js';
+import { BotEvents } from '../bot/Events.js';
+import { BotCore } from '../core/BotCore.js';
+import { EventBus } from '../core/EventBus.js';
+import { EVENTS } from '../config/constants.js';
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/ServiceRegistry.js').ServiceRegistry} ServiceRegistry
+ */
+
+/**
+ * @typedef {Object} BotInstanceConfig
+ * @property {string} username
+ * @property {string} host
+ * @property {number} port
+ * @property {string} [auth]
+ * @property {string} [version]
+ * @property {'miner' | 'builder' | 'fighter' | 'farmer' | 'scout'} [role]
+ */
+
+/**
+ * @typedef {Object} ManagedBot
+ * @property {string} id
+ * @property {string} username
+ * @property {any} bot
+ * @property {BotCore} botCore
+ * @property {EventBus} eventBus
+ * @property {'connecting' | 'online' | 'offline' | 'error'} status
+ */
+
+export class MultiBotLauncher {
+  /**
+   * @param {Logger} logger
+   * @param {ServiceRegistry} registry
+   * @param {Object} [options]
+   * @param {number} [options.maxBots]
+   * @param {number} [options.spawnDelayMs]
+   */
+  constructor(logger, registry, options = {}) {
+    this.logger = logger.child('MultiBotLauncher');
+    this.registry = registry;
+    this.maxBots = options.maxBots ?? 5;
+    this.spawnDelayMs = options.spawnDelayMs ?? 5000;
+
+    /** @type {Map<string, ManagedBot>} */
+    this.bots = new Map();
+
+    this.swarmCoordinator = new SwarmCoordinator(
+      this.logger.child('Swarm'),
+      registry.get('eventBus'),
+      { checkInterval: 5000, heartbeatTimeout: 15000 }
+    );
+
+    this._isRunning = false;
+    this._botCounter = 0;
+  }
+
+  /**
+   * Запуск multi-bot системы
+   * @param {BotInstanceConfig[]} botConfigs
+   * @returns {Promise<void>}
+   */
+  async launch(botConfigs) {
+    if (this._isRunning) {
+      this.logger.warn('[MultiBot] Already running');
+      return;
+    }
+
+    this._isRunning = true;
+    const configs = botConfigs.slice(0, this.maxBots);
+
+    this.logger.info(`[MultiBot] Launching ${configs.length} bots...`);
+
+    for (const config of configs) {
+      try {
+        await this._spawnBot(config);
+        // Задержка между спавнами для избежания flood
+        await this._delay(this.spawnDelayMs);
+      } catch (err) {
+        this.logger.error(`[MultiBot] Failed to spawn bot ${config.username}`, {
+          error: err.message
+        });
+      }
+    }
+
+    this.swarmCoordinator.startMonitoring();
+    this.logger.info(`[MultiBot] ${this.bots.size} bots online, swarm active`);
+  }
+
+  /**
+   * Спавн одного бота
+   * @param {BotInstanceConfig} config
+   * @returns {Promise<ManagedBot>}
+   * @private
+   */
+  async _spawnBot(config) {
+    const botId = `bot_${++this._botCounter}_${config.username}`;
+    const botEventBus = new EventBus(this.logger.child(`EventBus:${config.username}`));
+
+    this.logger.info(`[MultiBot] Spawning ${config.username}...`);
+
+    // Создаём BotClient
+    const botClient = new BotClient(
+      {
+        username: config.username,
+        host: config.host,
+        port: config.port,
+        auth: config.auth || 'offline',
+        version: config.version || false
+      },
+      this.logger.child(`Client:${config.username}`),
+      botEventBus
+    );
+
+    const managedBot = /** @type {ManagedBot} */ ({
+      id: botId,
+      username: config.username,
+      bot: null,
+      botCore: null,
+      eventBus: botEventBus,
+      status: 'connecting'
+    });
+
+    this.bots.set(botId, managedBot);
+
+    try {
+      const bot = await botClient.connect();
+      managedBot.bot = bot;
+      managedBot.status = 'online';
+
+      // Привязка событий
+      const botEvents = new BotEvents(bot, botEventBus, this.logger.child(`Events:${config.username}`));
+      botEvents.bind();
+
+      // Создаём BotCore для этого бота
+      const botRegistry = this._createBotRegistry(bot, botEventBus);
+      const botCore = new BotCore(bot, botRegistry);
+      managedBot.botCore = botCore;
+      botCore.start();
+
+      // Регистрация в Swarm
+      this.swarmCoordinator.registerBot(botId, config.username, bot, config.role || 'scout');
+      this.swarmCoordinator.bindSwarmChat(bot, botId);
+
+      // Heartbeat
+      this._startHeartbeat(botId, bot);
+
+      // Обработка отключения
+      botEventBus.onEvent(EVENTS.BOT_DISCONNECT, () => {
+        managedBot.status = 'offline';
+        this.swarmCoordinator.unregisterBot(botId);
+      });
+
+      botEventBus.onEvent(EVENTS.BOT_KICKED, (data) => {
+        managedBot.status = 'error';
+        this.logger.warn(`[MultiBot] ${config.username} kicked: ${data?.reason}`);
+        this.swarmCoordinator.unregisterBot(botId);
+      });
+
+      this.logger.info(`[MultiBot] ${config.username} online [${botId}]`);
+      return managedBot;
+
+    } catch (err) {
+      managedBot.status = 'error';
+      this.bots.delete(botId);
+      throw err;
+    }
+  }
+
+  /**
+   * Создание изолированного registry для бота
+   * @param {any} bot
+   * @param {EventBus} eventBus
+   * @returns {ServiceRegistry}
+   * @private
+   */
+  _createBotRegistry(bot, eventBus) {
+    // Клонируем базовый registry с переопределением bot-specific сервисов
+    const { ServiceRegistry } = this.registry.get('serviceRegistryConstructor') || {};
+    
+    // Используем родительский registry как базу
+    const botRegistry = Object.create(Object.getPrototypeOf(this.registry));
+    botRegistry._services = new Map(this.registry._services);
+    botRegistry._services.set('bot', { name: 'bot', instance: bot, priority: 20 });
+    botRegistry._services.set('eventBus', { name: 'eventBus', instance: eventBus, priority: 2 });
+    
+    return botRegistry;
+  }
+
+  /**
+   * Heartbeat для бота
+   * @param {string} botId
+   * @param {any} bot
+   * @private
+   */
+  _startHeartbeat(botId, bot) {
+    const interval = setInterval(() => {
+      if (bot?.entity) {
+        this.swarmCoordinator.receiveHeartbeat(botId);
+      }
+    }, 5000);
+    
+    if (typeof interval.unref === 'function') interval.unref();
+  }
+
+  /**
+   * Назначение задачи конкретному боту
+   * @param {string} botId
+   * @param {string} task
+   */
+  assignTask(botId, task) {
+    this.swarmCoordinator.assignTask(botId, task);
+  }
+
+  /**
+   * Broadcast команда всем ботам
+   * @param {string} command
+   */
+  broadcastCommand(command) {
+    for (const managed of this.bots.values()) {
+      if (managed.bot && managed.status === 'online') {
+        try {
+          managed.bot.chat(command);
+        } catch (err) {
+          this.logger.warn(`[MultiBot] Broadcast to ${managed.username} failed`, {
+            error: err.message
+          });
+        }
+      }
+    }
+  }
+
+  /**
+   * Статус всех ботов
+   * @returns {Object}
+   */
+  getStatus() {
+    const swarmStatus = this.swarmCoordinator.getSwarmStatus();
+    return {
+      totalBots: this.bots.size,
+      onlineBots: Array.from(this.bots.values()).filter(b => b.status === 'online').length,
+      swarm: swarmStatus,
+      bots: Array.from(this.bots.values()).map(b => ({
+        id: b.id,
+        username: b.username,
+        status: b.status
+      }))
+    };
+  }
+
+  /**
+   * Graceful shutdown всех ботов
+   * @returns {Promise<void>}
+   */
+  async shutdown() {
+    this.logger.info('[MultiBot] Shutting down all bots...');
+    this._isRunning = false;
+    this.swarmCoordinator.stopMonitoring();
+
+    const shutdownPromises = [];
+    for (const managed of this.bots.values()) {
+      shutdownPromises.push(
+        (async () => {
+          try {
+            if (managed.botCore) managed.botCore.stop();
+            if (managed.bot) managed.bot.quit();
+          } catch (err) {
+            this.logger.warn(`[MultiBot] Error stopping ${managed.username}`, {
+              error: err.message
+            });
+          }
+        })()
+      );
+    }
+
+    await Promise.allSettled(shutdownPromises);
+    this.bots.clear();
+    this.logger.info('[MultiBot] All bots stopped');
+  }
+
+  /**
+   * @param {number} ms
+   * @returns {Promise<void>}
+   * @private
+   */
+  _delay(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+}
+
+
+============================================================
+===== FILE: src/multibot/SwarmCoordinator.js =====
+============================================================
+
+/**
+ * @file SwarmCoordinator.js
+ * @description Координатор роя мульти-ботов:
+ *  - реестр участников и ролей
+ *  - heartbeat-мониторинг и failover (бот умер -> задача переназначается)
+ *  - выбор лидера (детерминированно, по наименьшему id)
+ *  - межботовое общение через приватный чат (whisper-протокол [SWARM])
+ */
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+/**
+ * @typedef {Object} SwarmMember
+ * @property {string} id
+ * @property {string} username
+ * @property {'miner' | 'builder' | 'fighter' | 'farmer' | 'scout'} role
+ * @property {any} botInstance
+ * @property {string|null} currentTask
+ */
+
+/** Префикс протокола роя в приватных сообщениях */
+export const SWARM_PREFIX = '[SWARM]';
+
+export class SwarmCoordinator {
+  /**
+   * @param {Logger} [logger] 
+   * @param {EventBus} [eventBus] шина для публикации swarm-событий
+   * @param {{ checkInterval?: number, heartbeatTimeout?: number }} [options]
+   */
+  constructor(logger = undefined, eventBus = undefined, options = {}) {
+    /** @type {Map<string, SwarmMember>} */
+    this.members = new Map();
+    /** @type {Map<string, number>} id -> timestamp последнего heartbeat */
+    this.heartbeats = new Map();
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.options = Object.assign({ checkInterval: 5000, heartbeatTimeout: 15000 }, options);
+    /** @type {ReturnType<typeof setInterval> | null} */
+    this._monitorInterval = null;
+    /** @type {string|null} */
+    this.leaderId = null;
+  }
+
+  /**
+   * Регистрация бота в рое
+   * @param {string} id
+   * @param {string} username
+   * @param {any} botInstance
+   * @param {'miner' | 'builder' | 'fighter' | 'farmer' | 'scout'} [role='scout']
+   */
+  registerBot(id, username, botInstance, role = 'scout') {
+    this.members.set(id, { id, username, role, botInstance, currentTask: null });
+    this.heartbeats.set(id, Date.now());
+
+    // Если лидера нет — первый зарегистрированный становится лидером
+    if (!this.leaderId) this.electLeader();
+
+    if (this.logger) {
+      this.logger.info(`SwarmCoordinator: Registered bot "${username}" [id=${id}] with role "${role}"`);
+    }
+    if (this.eventBus) {
+      this.eventBus.emitEvent('swarm.member_joined', { id, username, role });
+    }
+  }
+
+  /**
+   * Снятие бота с учёта; его задача переназначается живому участнику
+   * @param {string} id
+   */
+  unregisterBot(id) {
+    const member = this.members.get(id);
+    if (!member) return;
+
+    const orphanedTask = member.currentTask;
+    this.members.delete(id);
+    this.heartbeats.delete(id);
+
+    if (this.logger) {
+      this.logger.info(`SwarmCoordinator: Unregistered bot ${member.username} [${id}]`);
+    }
+    if (this.eventBus) {
+      this.eventBus.emitEvent('swarm.member_left', { id, username: member.username });
+    }
+
+    // Если ушёл лидер — перевыборы
+    if (this.leaderId === id) {
+      this.leaderId = null;
+      this.electLeader();
+    }
+
+    // Failover: подхват осиротевшей задачи
+    if (orphanedTask) {
+      this._reassignTask(orphanedTask, id);
+    }
+  }
+
+  /**
+   * Назначение роли боту
+   * @param {string} id
+   * @param {'miner' | 'builder' | 'fighter' | 'farmer' | 'scout'} role
+   */
+  setRole(id, role) {
+    const member = this.members.get(id);
+    if (member) member.role = role;
+  }
+
+  /**
+   * Назначение задачи боту с подтверждением приёма.
+   * Если бот отклонил задачу — она переназначается другому свободному.
+   * @param {string} id
+   * @param {string} task
+   */
+  assignTask(id, task) {
+    const member = this.members.get(id);
+    if (!member) return;
+
+    // Если у бота нет receiveSwarmTask — принимаем задачу сразу (синхронно)
+    if (!member.botInstance || typeof member.botInstance.receiveSwarmTask !== 'function') {
+      member.currentTask = task;
+      if (this.logger) {
+        this.logger.info(`SwarmCoordinator: Assigned task "${task}" to bot "${member.username}"`);
+      }
+      if (this.eventBus) {
+        this.eventBus.emitEvent('swarm.task_assigned', { id, task });
+      }
+      return;
+    }
+
+    // Асинхронное подтверждение приёма задачи
+    Promise.resolve(this._requestTaskAcceptance(member, task))
+      .then((accepted) => {
+        if (accepted) {
+          member.currentTask = task;
+          if (this.logger) {
+            this.logger.info(`SwarmCoordinator: Assigned task "${task}" to bot "${member.username}"`);
+          }
+          if (this.eventBus) {
+            this.eventBus.emitEvent('swarm.task_assigned', { id, task });
+          }
+        } else {
+          if (this.logger) {
+            this.logger.info(`SwarmCoordinator: Bot ${member.username} rejected task "${task}", reassigning`);
+          }
+          this._reassignTask(task, id);
+        }
+      })
+      .catch(() => this._reassignTask(task, id));
+  }
+
+  /**
+   * Отметка задачи как выполненной (бот освобождается)
+   * @param {string} id
+   */
+  completeTask(id) {
+    const member = this.members.get(id);
+    if (!member) return;
+    const task = member.currentTask;
+    member.currentTask = null;
+    if (task && this.eventBus) {
+      this.eventBus.emitEvent('swarm.task_completed', { id, task });
+    }
+  }
+
+  /**
+   * Heartbeat от бота (вызывается самим ботом или приходит по whisper)
+   * @param {string} id
+   */
+  receiveHeartbeat(id) {
+    if (!this.members.has(id)) return;
+    this.heartbeats.set(id, Date.now());
+  }
+
+  /**
+   * Периодический мониторинг: бот без heartbeat считается мёртвым,
+   * снимается с учёта, его задача уходит другому (failover)
+   */
+  startMonitoring() {
+    if (this._monitorInterval) return;
+    this._monitorInterval = setInterval(() => {
+      const now = Date.now();
+      for (const [id, ts] of this.heartbeats.entries()) {
+        if (now - ts > this.options.heartbeatTimeout) {
+          const member = this.members.get(id);
+          if (member && this.logger) {
+            this.logger.warn(`SwarmCoordinator: no heartbeat from ${member.username} (${id}), treating as offline`);
+          }
+          this.unregisterBot(id);
+        }
+      }
+    }, this.options.checkInterval);
+    // Не держим процесс живым только ради мониторинга
+    if (typeof this._monitorInterval.unref === 'function') this._monitorInterval.unref();
+  }
+
+  stopMonitoring() {
+    if (this._monitorInterval) {
+      clearInterval(this._monitorInterval);
+      this._monitorInterval = null;
+    }
+  }
+
+  /**
+   * Детерминированный выбор лидера — наименьший id среди живых
+   */
+  electLeader() {
+    const ids = Array.from(this.members.keys()).sort();
+    this.leaderId = ids.length > 0 ? ids[0] : null;
+    if (this.logger) this.logger.info(`SwarmCoordinator: elected leader ${this.leaderId}`);
+    if (this.eventBus) {
+      this.eventBus.emitEvent('swarm.leader', { leaderId: this.leaderId });
+    }
+  }
+
+  /**
+   * Переназначение задачи первому свободному участнику
+   * @private
+   * @param {string} task
+   * @param {string} failedId
+   */
+  _reassignTask(task, failedId) {
+    const candidates = Array.from(this.members.values())
+      .filter((m) => m.id !== failedId && m.currentTask == null);
+    if (candidates.length === 0) {
+      if (this.logger) {
+        this.logger.warn(`SwarmCoordinator: no idle members to reassign task "${task}"`);
+      }
+      if (this.eventBus) {
+        this.eventBus.emitEvent('swarm.task_orphaned', { task, failedId });
+      }
+      return;
+    }
+    const pick = candidates[0];
+    if (this.logger) {
+      this.logger.info(`SwarmCoordinator: reassigning task "${task}" from ${failedId} to ${pick.username}`);
+    }
+    this.assignTask(pick.id, task);
+  }
+
+  /**
+   * Запрос у бота подтверждения приёма задачи
+   * @private
+   * @param {SwarmMember} member
+   * @param {string} task
+   * @returns {Promise<boolean>}
+   */
+  async _requestTaskAcceptance(member, task) {
+    try {
+      if (member.botInstance && typeof member.botInstance.receiveSwarmTask === 'function') {
+        const res = member.botInstance.receiveSwarmTask(task);
+        if (res && typeof res.then === 'function') return await res;
+        return !!res;
+      }
+      // Нет API подтверждения — считаем, что принял
+      return true;
+    } catch (e) {
+      const err = /** @type {any} */ (e);
+      if (this.logger) {
+        this.logger.warn(`SwarmCoordinator: task request error for ${member.username}: ${err?.message || err}`);
+      }
+      return false;
+    }
+  }
+
+  // ─── МЕЖБОТОВОЕ ОБЩЕНИЕ (whisper-протокол) ───────────────
+
+  /**
+   * Приватное сообщение конкретному боту роя по протоколу [SWARM].
+   * Транспорт — whisper того бота, который отправляет (senderInstance),
+   * либо любого доступного участника, если sender не указан.
+   * @param {string} targetId
+   * @param {{ type: string, [key: string]: any }} message
+   * @param {any} [senderInstance] bot-инстанс отправителя
+   * @returns {boolean}
+   */
+  sendPrivateMessage(targetId, message, senderInstance = undefined) {
+    const target = this.members.get(targetId);
+    if (!target) return false;
+
+    const sender = senderInstance || this._anyBotInstance();
+    if (!sender || typeof sender.whisper !== 'function') return false;
+
+    try {
+      sender.whisper(target.username, `${SWARM_PREFIX} ${JSON.stringify(message)}`);
+      return true;
+    } catch (e) {
+      const err = /** @type {any} */ (e);
+      if (this.logger) {
+        this.logger.warn(`SwarmCoordinator: whisper to ${target.username} failed: ${err?.message || err}`);
+      }
+      return false;
+    }
+  }
+
+  /**
+   * Подписка бота на swarm-сообщения из приватного чата.
+   * Обрабатывает heartbeat / task_complete / task_failed / help_request.
+   * @param {any} bot bot-инстанс, который слушает whisper
+   * @param {string} selfId id этого бота в рое
+   * @param {(msg: object, from: string) => void} [onMessage] хук для прочих сообщений
+   */
+  bindSwarmChat(bot, selfId, onMessage = undefined) {
+    if (!bot || typeof bot.on !== 'function') return;
+
+    bot.on('whisper', (/** @type {string} */ from, /** @type {string} */ raw) => {
+      if (typeof raw !== 'string' || !raw.startsWith(SWARM_PREFIX)) return;
+
+      let msg;
+      try {
+        msg = JSON.parse(raw.slice(SWARM_PREFIX.length).trim());
+      } catch {
+        return; // не наш протокол / битый JSON — игнорируем
+      }
+
+      switch (msg.type) {
+        case 'heartbeat':
+          if (msg.id) this.receiveHeartbeat(msg.id);
+          break;
+        case 'task_complete':
+          if (msg.id) this.completeTask(msg.id);
+          break;
+        case 'task_failed':
+          if (msg.id && msg.task) {
+            if (this.logger) {
+              this.logger.warn(`SwarmCoordinator: bot ${msg.id} failed task "${msg.task}": ${msg.reason || '?'}`);
+            }
+            this.completeTask(msg.id);
+            this._reassignTask(msg.task, msg.id);
+          }
+          break;
+        case 'help_request':
+          if (this.eventBus) {
+            this.eventBus.emitEvent('swarm.help_request', { from: msg.id || from, position: msg.position });
+          }
+          break;
+        default:
+          break;
+      }
+
+      if (onMessage) onMessage(msg, from);
+    });
+  }
+
+  /**
+   * Рассылка сообщения всем ботам роя (публичный чат каждого)
+   * @param {string} message
+   */
+  broadcast(message) {
+    for (const member of this.members.values()) {
+      if (member.botInstance && typeof member.botInstance.chat === 'function') {
+        member.botInstance.chat(message);
+      }
+    }
+  }
+
+  /**
+   * Статус всех участников роя
+   * @returns {Array<{ id: string, username: string, role: string, task: string|null, isLeader: boolean, alive: boolean }>}
+   */
+  getSwarmStatus() {
+    const now = Date.now();
+    return Array.from(this.members.values()).map((m) => ({
+      id: m.id,
+      username: m.username,
+      role: m.role,
+      task: m.currentTask,
+      isLeader: m.id === this.leaderId,
+      alive: now - (this.heartbeats.get(m.id) || 0) <= this.options.heartbeatTimeout
+    }));
+  }
+
+  /**
+   * @private
+   * @returns {any|null}
+   */
+  _anyBotInstance() {
+    for (const m of this.members.values()) {
+      if (m.botInstance) return m.botInstance;
+    }
+    return null;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/raids/OceanMonumentRaid.js =====
+============================================================
+
+/**
+ * @file OceanMonumentRaid.js
+ * @description Рейд на океанический монумент — фарм стражей и призмарина
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+/**
+ * Ценные блоки в монументе
+ */
+const VALUABLE_BLOCKS = Object.freeze({
+  prismarine: true,
+  prismarine_bricks: true,
+  dark_prismarine: true,
+  sea_lantern: true,
+  wet_sponge: true,
+  gold_block: true
+});
+
+/**
+ * Дроп со стражей
+ */
+const GUARDIAN_DROPS = Object.freeze([
+  'prismarine_shard',
+  'prismarine_crystals',
+  'raw_cod',
+  'raw_salmon'
+]);
+
+export class OceanMonumentRaid {
+  /**
+   * @param {Bot} bot
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {number} [options.minOxygen]
+   * @param {number} [options.maxGuardians]
+   */
+  constructor(bot, logger = undefined, eventBus = undefined, options = {}) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.minOxygen = options.minOxygen || 4;
+    this.maxGuardians = options.maxGuardians || 50;
+
+    this._isActive = false;
+    this._guardiansKilled = 0;
+    this._blocksCollected = {};
+    this._monumentCenter = null;
+  }
+
+  /**
+   * Поиск океанического монумента
+   * @returns {Promise<Object|null>}
+   */
+  async findMonument() {
+    const pos = this.bot.entity?.position;
+    if (!pos) return null;
+
+    // Ищем призмарин в радиусе 64 блоков
+    for (let dx = -64; dx <= 64; dx += 8) {
+      for (let dz = -64; dz <= 64; dz += 8) {
+        for (let dy = 20; dy <= 60; dy += 4) {
+          const block = this.bot.blockAt(pos.offset(dx, dy - pos.y, dz));
+          if (block && VALUABLE_BLOCKS[block.name]) {
+            this._monumentCenter = { x: pos.x + dx, y: dy, z: pos.z + dz };
+            this.logger?.info(`[OceanRaid] Monument found at ${this._monumentCenter.x}, ${this._monumentCenter.z}`);
+            return this._monumentCenter;
+          }
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Запуск рейда на монумент
+   * @returns {Promise<Object>}
+   */
+  async startRaid() {
+    if (this._isActive) {
+      return { status: 'already_active' };
+    }
+
+    this._isActive = true;
+    this._guardiansKilled = 0;
+    this._blocksCollected = {};
+
+    this.logger?.info('[OceanRaid] Starting Ocean Monument raid...');
+    this.eventBus?.emitEvent('oceanraid:started', {});
+
+    try {
+      // Проверяем снаряжение
+      const hasWaterBreathing = this._checkWaterBreathing();
+      if (!hasWaterBreathing) {
+        this.logger?.warn('[OceanRaid] No water breathing - limited time');
+      }
+
+      // Ищем монумент если не знаем где
+      if (!this._monumentCenter) {
+        const found = await this.findMonument();
+        if (!found) {
+          return { status: 'monument_not_found' };
+        }
+      }
+
+      // Фармим стражей
+      await this._farmGuardians();
+
+      // Собираем блоки
+      await this._collectBlocks();
+
+      this.logger?.info(`[OceanRaid] Raid completed: ${this._guardiansKilled} guardians killed`);
+      this.eventBus?.emitEvent('oceanraid:completed', {
+        guardiansKilled: this._guardiansKilled,
+        blocksCollected: this._blocksCollected
+      });
+
+      return {
+        status: 'completed',
+        guardiansKilled: this._guardiansKilled,
+        blocksCollected: this._blocksCollected
+      };
+
+    } catch (err) {
+      this.logger?.error('[OceanRaid] Raid failed', { error: err.message });
+      return { status: 'error', error: err.message };
+    } finally {
+      this._isActive = false;
+    }
+  }
+
+  /**
+   * Проверка водного дыхания
+   * @returns {boolean}
+   * @private
+   */
+  _checkWaterBreathing() {
+    // Проверяем эффекты
+    const effects = this.bot.entity?.effects || {};
+    for (const effect of Object.values(effects)) {
+      if (effect.id === 13) return true; // Water Breathing
+    }
+
+    // Проверяем зелья в инвентаре
+    const potion = this.bot.inventory.items().find(i => 
+      i.name?.includes('water_breathing') || i.name?.includes('potion')
+    );
+    
+    return !!potion;
+  }
+
+  /**
+   * Фарм стражей
+   * @private
+   */
+  async _farmGuardians() {
+    this.logger?.info('[OceanRaid] Farming guardians...');
+
+    while (this._guardiansKilled < this.maxGuardians && this._isActive) {
+      // Проверка кислорода
+      if (this.bot.oxygenLevel < this.minOxygen * 20) {
+        await this._surface();
+        continue;
+      }
+
+      // Ищем стража
+      const guardian = this._findNearestGuardian();
+      if (!guardian) {
+        await this._delay(2000);
+        continue;
+      }
+
+      try {
+        // Подплываем и атакуем
+        await this._navigateTo(guardian.position, 3);
+        
+        const sword = this._findBestSword();
+        if (sword) {
+          await this.bot.equip(sword, 'hand');
+        }
+        
+        await this.bot.attack(guardian);
+        this._guardiansKilled++;
+        
+        this.eventBus?.emitEvent('oceanraid:guardian_killed', { count: this._guardiansKilled });
+
+      } catch (err) {
+        this.logger?.debug('[OceanRaid] Attack failed', { error: err.message });
+      }
+
+      await this._delay(500);
+    }
+  }
+
+  /**
+   * Поиск ближайшего стража
+   * @returns {Object|null}
+   * @private
+   */
+  _findNearestGuardian() {
+    const pos = this.bot.entity?.position;
+    if (!pos) return null;
+
+    let nearest = null;
+    let minDist = 32;
+
+    for (const entity of Object.values(this.bot.entities)) {
+      if (entity.name !== 'guardian' && entity.name !== 'elder_guardian') continue;
+      
+      const dist = entity.position?.distanceTo(pos);
+      if (dist && dist < minDist) {
+        minDist = dist;
+        nearest = entity;
+      }
+    }
+
+    return nearest;
+  }
+
+  /**
+   * Всплытие для воздуха
+   * @private
+   */
+  async _surface() {
+    this.logger?.debug('[OceanRaid] Surfacing for air...');
+    
+    const pos = this.bot.entity?.position;
+    if (!pos) return;
+
+    // Плывём вверх
+    this.bot.setControlState('jump', true);
+    await this._delay(2000);
+    this.bot.setControlState('jump', false);
+  }
+
+  /**
+   * Сбор ценных блоков
+   * @private
+   */
+  async _collectBlocks() {
+    if (!this._monumentCenter) return;
+
+    this.logger?.info('[OceanRaid] Collecting valuable blocks...');
+
+    const center = this._monumentCenter;
+    const radius = 30;
+
+    for (let dx = -radius; dx <= radius; dx += 2) {
+      for (let dy = -10; dy <= 20; dy += 2) {
+        for (let dz = -radius; dz <= radius; dz += 2) {
+          if (!this._isActive) return;
+
+          const pos = { x: center.x + dx, y: center.y + dy, z: center.z + dz };
+          const block = this.bot.blockAt(pos);
+
+          if (block && VALUABLE_BLOCKS[block.name]) {
+            // Проверка кислорода
+            if (this.bot.oxygenLevel < this.minOxygen * 20) {
+              await this._surface();
+            }
+
+            try {
+              await this._navigateTo(pos, 3);
+              await this.bot.dig(block);
+              
+              this._blocksCollected[block.name] = (this._blocksCollected[block.name] || 0) + 1;
+            } catch (err) {
+              // Игнорируем ошибки копания
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Поиск лучшего меча
+   * @returns {Object|null}
+   * @private
+   */
+  _findBestSword() {
+    const swords = ['netherite_sword', 'diamond_sword', 'iron_sword', 'stone_sword'];
+    for (const name of swords) {
+      const sword = this.bot.inventory.items().find(i => i.name === name);
+      if (sword) return sword;
+    }
+    return null;
+  }
+
+  /**
+   * Навигация
+   * @param {Object} target
+   * @param {number} range
+   * @private
+   */
+  async _navigateTo(target, range = 2) {
+    try {
+      const pathfinderPkg = await import('mineflayer-pathfinder');
+      const { goals } = pathfinderPkg.default || pathfinderPkg;
+      
+      const goal = new goals.GoalNear(target.x, target.y, target.z, range);
+      await this.bot.pathfinder.goto(goal);
+    } catch (err) {
+      this.logger?.debug('[OceanRaid] Navigation failed', { error: err.message });
+    }
+  }
+
+  /**
+   * @param {number} ms
+   * @private
+   */
+  _delay(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  /**
+   * Остановка рейда
+   */
+  stop() {
+    this._isActive = false;
+  }
+
+  /**
+   * Статус
+   * @returns {Object}
+   */
+  getStatus() {
+    return {
+      active: this._isActive,
+      guardiansKilled: this._guardiansKilled,
+      blocksCollected: this._blocksCollected,
+      monumentFound: !!this._monumentCenter
+    };
+  }
+}
+
+
+============================================================
+===== FILE: src/raids/WoodlandMansionRaid.js =====
+============================================================
+
+/**
+ * @file WoodlandMansionRaid.js
+ * @description Исследование лесного особняка — сбор тотемов и лута
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+/**
+ * Ценные предметы в особняке
+ */
+const VALUABLE_ITEMS = Object.freeze({
+  totem_of_undying: { priority: 10 },
+  emerald: { priority: 8 },
+  diamond: { priority: 8 },
+  enchanted_book: { priority: 7 },
+  golden_apple: { priority: 6 },
+  enchanted_golden_apple: { priority: 10 },
+  iron_ingot: { priority: 4 },
+  gold_ingot: { priority: 5 }
+});
+
+/**
+ * Враждебные мобы в особняке
+ */
+const HOSTILE_MOBS = Object.freeze([
+  'vindicator',
+  'evoker',
+  'vex',
+  'witch'
+]);
+
+export class WoodlandMansionRaid {
+  /**
+   * @param {Bot} bot
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {number} [options.minHealth]
+   * @param {boolean} [options.killHostiles]
+   */
+  constructor(bot, logger = undefined, eventBus = undefined, options = {}) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.minHealth = options.minHealth || 8;
+    this.killHostiles = options.killHostiles ?? true;
+
+    this._isActive = false;
+    this._mansionCenter = null;
+    this._exploredRooms = new Set();
+    this._totemsFound = 0;
+    this._chestsLooted = 0;
+    this._mobsKilled = 0;
+  }
+
+  /**
+   * Поиск лесного особняка
+   * @returns {Promise<Object|null>}
+   */
+  async findMansion() {
+    const pos = this.bot.entity?.position;
+    if (!pos) return null;
+
+    // Ищем характерные блоки особняка (тёмный дуб)
+    const mansionBlocks = ['dark_oak_planks', 'dark_oak_log', 'dark_oak_stairs'];
+    
+    for (let dx = -128; dx <= 128; dx += 16) {
+      for (let dz = -128; dz <= 128; dz += 16) {
+        for (let dy = 50; dy <= 100; dy += 8) {
+          const block = this.bot.blockAt(pos.offset(dx, dy - pos.y, dz));
+          if (block && mansionBlocks.includes(block.name)) {
+            this._mansionCenter = { x: pos.x + dx, y: dy, z: pos.z + dz };
+            this.logger?.info(`[MansionRaid] Mansion found at ${this._mansionCenter.x}, ${this._mansionCenter.z}`);
+            this.eventBus?.emitEvent('mansionraid:found', this._mansionCenter);
+            return this._mansionCenter;
+          }
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Запуск рейда на особняк
+   * @returns {Promise<Object>}
+   */
+  async startRaid() {
+    if (this._isActive) {
+      return { status: 'already_active' };
+    }
+
+    this._isActive = true;
+    this._totemsFound = 0;
+    this._chestsLooted = 0;
+    this._mobsKilled = 0;
+    this._exploredRooms.clear();
+
+    this.logger?.info('[MansionRaid] Starting Woodland Mansion raid...');
+    this.eventBus?.emitEvent('mansionraid:started', {});
+
+    try {
+      // Ищем особняк если не знаем где
+      if (!this._mansionCenter) {
+        const found = await this.findMansion();
+        if (!found) {
+          return { status: 'mansion_not_found' };
+        }
+      }
+
+      // Исследуем особняк по этажам
+      for (let floor = 0; floor < 3 && this._isActive; floor++) {
+        await this._exploreFloor(floor);
+      }
+
+      this.logger?.info(`[MansionRaid] Raid completed: ${this._totemsFound} totems, ${this._chestsLooted} chests`);
+      this.eventBus?.emitEvent('mansionraid:completed', {
+        totemsFound: this._totemsFound,
+        chestsLooted: this._chestsLooted,
+        mobsKilled: this._mobsKilled
+      });
+
+      return {
+        status: 'completed',
+        totemsFound: this._totemsFound,
+        chestsLooted: this._chestsLooted,
+        mobsKilled: this._mobsKilled
+      };
+
+    } catch (err) {
+      this.logger?.error('[MansionRaid] Raid failed', { error: err.message });
+      return { status: 'error', error: err.message };
+    } finally {
+      this._isActive = false;
+    }
+  }
+
+  /**
+   * Исследование одного этажа
+   * @param {number} floor
+   * @private
+   */
+  async _exploreFloor(floor) {
+    if (!this._mansionCenter) return;
+
+    const baseY = this._mansionCenter.y + floor * 8;
+    this.logger?.info(`[MansionRaid] Exploring floor ${floor + 1}...`);
+
+    // Сканируем комнаты на этаже
+    for (let dx = -30; dx <= 30 && this._isActive; dx += 10) {
+      for (let dz = -30; dz <= 30 && this._isActive; dz += 10) {
+        const roomKey = `${floor}_${dx}_${dz}`;
+        if (this._exploredRooms.has(roomKey)) continue;
+
+        const roomPos = {
+          x: this._mansionCenter.x + dx,
+          y: baseY,
+          z: this._mansionCenter.z + dz
+        };
+
+        // Проверяем здоровье
+        if (this.bot.health < this.minHealth) {
+          await this._retreat();
+          continue;
+        }
+
+        // Убиваем врагов
+        if (this.killHostiles) {
+          await this._clearHostiles(roomPos);
+        }
+
+        // Ищем сундуки
+        await this._lootChests(roomPos);
+
+        // Ищем эвокеров (дропают тотемы)
+        await this._huntEvokers(roomPos);
+
+        this._exploredRooms.add(roomKey);
+      }
+    }
+  }
+
+  /**
+   * Очистка комнаты от врагов
+   * @param {Object} center
+   * @private
+   */
+  async _clearHostiles(center) {
+    const pos = this.bot.entity?.position;
+    if (!pos) return;
+
+    for (const entity of Object.values(this.bot.entities)) {
+      if (!HOSTILE_MOBS.includes(entity.name)) continue;
+      
+      const dist = entity.position?.distanceTo(center);
+      if (dist && dist < 15) {
+        try {
+          await this._navigateTo(entity.position, 3);
+          
+          const sword = this._findBestSword();
+          if (sword) {
+            await this.bot.equip(sword, 'hand');
+          }
+          
+          await this.bot.attack(entity);
+          this._mobsKilled++;
+          
+          this.eventBus?.emitEvent('mansionraid:mob_killed', { 
+            type: entity.name, 
+            count: this._mobsKilled 
+          });
+        } catch (err) {
+          this.logger?.debug('[MansionRaid] Attack failed', { error: err.message });
+        }
+      }
+    }
+  }
+
+  /**
+   * Лутание сундуков
+   * @param {Object} center
+   * @private
+   */
+  async _lootChests(center) {
+    const radius = 10;
+
+    for (let dx = -radius; dx <= radius; dx += 2) {
+      for (let dy = -3; dy <= 3; dy += 2) {
+        for (let dz = -radius; dz <= radius; dz += 2) {
+          const pos = { x: center.x + dx, y: center.y + dy, z: center.z + dz };
+          const block = this.bot.blockAt(pos);
+
+          if (block?.name === 'chest') {
+            try {
+              await this._navigateTo(pos, 2);
+              const chest = await this.bot.openChest(block);
+              
+              // Забираем ценные предметы
+              for (const item of chest.containerItems()) {
+                if (VALUABLE_ITEMS[item.name]) {
+                  await chest.withdraw(item.type, null, item.count);
+                  
+                  if (item.name === 'totem_of_undying') {
+                    this._totemsFound++;
+                    this.eventBus?.emitEvent('mansionraid:totem_found', { count: this._totemsFound });
+                  }
+                }
+              }
+              
+              chest.close();
+              this._chestsLooted++;
+              
+            } catch (err) {
+              this.logger?.debug('[MansionRaid] Chest loot failed', { error: err.message });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Охота на эвокеров (дропают тотемы)
+   * @param {Object} center
+   * @private
+   */
+  async _huntEvokers(center) {
+    for (const entity of Object.values(this.bot.entities)) {
+      if (entity.name !== 'evoker') continue;
+      
+      const dist = entity.position?.distanceTo(center);
+      if (dist && dist < 20) {
+        try {
+          await this._navigateTo(entity.position, 3);
+          
+          const sword = this._findBestSword();
+          if (sword) {
+            await this.bot.equip(sword, 'hand');
+          }
+          
+          await this.bot.attack(entity);
+          this._mobsKilled++;
+          
+          // Эвокер всегда дропает тотем
+          this._totemsFound++;
+          this.eventBus?.emitEvent('mansionraid:evoker_killed', { totems: this._totemsFound });
+          
+        } catch (err) {
+          this.logger?.debug('[MansionRaid] Evoker hunt failed', { error: err.message });
+        }
+      }
+    }
+  }
+
+  /**
+   * Отступление
+   * @private
+   */
+  async _retreat() {
+    this.logger?.warn('[MansionRaid] Low health, retreating...');
+    this.eventBus?.emitEvent('mansionraid:retreating', { health: this.bot.health });
+    
+    // Выходим из особняка
+    if (this._mansionCenter) {
+      const exitPos = {
+        x: this._mansionCenter.x + 40,
+        y: this._mansionCenter.y,
+        z: this._mansionCenter.z + 40
+      };
+      await this._navigateTo(exitPos, 5);
+    }
+  }
+
+  /**
+   * Поиск лучшего меча
+   * @returns {Object|null}
+   * @private
+   */
+  _findBestSword() {
+    const swords = ['netherite_sword', 'diamond_sword', 'iron_sword', 'stone_sword'];
+    for (const name of swords) {
+      const sword = this.bot.inventory.items().find(i => i.name === name);
+      if (sword) return sword;
+    }
+    return null;
+  }
+
+  /**
+   * Навигация
+   * @param {Object} target
+   * @param {number} range
+   * @private
+   */
+  async _navigateTo(target, range = 2) {
+    try {
+      const pathfinderPkg = await import('mineflayer-pathfinder');
+      const { goals } = pathfinderPkg.default || pathfinderPkg;
+      
+      const goal = new goals.GoalNear(target.x, target.y, target.z, range);
+      await this.bot.pathfinder.goto(goal);
+    } catch (err) {
+      this.logger?.debug('[MansionRaid] Navigation failed', { error: err.message });
+    }
+  }
+
+  /**
+   * Остановка рейда
+   */
+  stop() {
+    this._isActive = false;
+  }
+
+  /**
+   * Статус
+   * @returns {Object}
+   */
+  getStatus() {
+    return {
+      active: this._isActive,
+      totemsFound: this._totemsFound,
+      chestsLooted: this._chestsLooted,
+      mobsKilled: this._mobsKilled,
+      roomsExplored: this._exploredRooms.size,
+      mansionFound: !!this._mansionCenter
+    };
+  }
+}
+
+
+============================================================
+===== FILE: src/replay/ReplaySystem.js =====
+============================================================
+
+/**
+ * @file ReplaySystem.js
+ * @description Запись и воспроизведение действий бота
+ */
+
+import fs from 'fs';
+import path from 'path';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+/**
+ * @typedef {Object} ReplayFrame
+ * @property {number} timestamp
+ * @property {Object} position
+ * @property {Object} rotation
+ * @property {string} action
+ * @property {Object} [data]
+ */
+
+/**
+ * @typedef {Object} Replay
+ * @property {string} id
+ * @property {string} name
+ * @property {number} startTime
+ * @property {number} endTime
+ * @property {ReplayFrame[]} frames
+ * @property {Object} metadata
+ */
+
+export class ReplaySystem {
+  /**
+   * @param {Bot} bot
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {string} [options.replayDir]
+   * @param {number} [options.maxFrames]
+   */
+  constructor(bot, logger = undefined, eventBus = undefined, options = {}) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.replayDir = path.resolve(process.cwd(), options.replayDir || './replays');
+    this.maxFrames = options.maxFrames || 10000;
+
+    this._isRecording = false;
+    this._isPlaying = false;
+    this._currentReplay = null;
+    this._recordInterval = null;
+    this._playbackIndex = 0;
+  }
+
+  /**
+   * Начало записи
+   * @param {string} [name]
+   * @returns {string} ID записи
+   */
+  startRecording(name = '') {
+    if (this._isRecording) {
+      this.logger?.warn('[Replay] Already recording');
+      return null;
+    }
+
+    const id = `replay_${Date.now()}`;
+    
+    this._currentReplay = {
+      id,
+      name: name || id,
+      startTime: Date.now(),
+      endTime: 0,
+      frames: [],
+      metadata: {
+        botUsername: this.bot.username,
+        version: '1.0'
+      }
+    };
+
+    this._isRecording = true;
+    this._ensureDir();
+
+    // Записываем кадры каждые 100мс
+    this._recordInterval = setInterval(() => {
+      this._recordFrame();
+    }, 100);
+
+    this.logger?.info(`[Replay] Recording started: ${id}`);
+    this.eventBus?.emitEvent('replay:recording_started', { id });
+
+    return id;
+  }
+
+  /**
+   * Остановка записи
+   * @returns {Replay|null}
+   */
+  stopRecording() {
+    if (!this._isRecording || !this._currentReplay) {
+      return null;
+    }
+
+    this._isRecording = false;
+    
+    if (this._recordInterval) {
+      clearInterval(this._recordInterval);
+      this._recordInterval = null;
+    }
+
+    this._currentReplay.endTime = Date.now();
+    
+    // Сохраняем в файл
+    this._saveReplay(this._currentReplay);
+
+    this.logger?.info(`[Replay] Recording stopped: ${this._currentReplay.frames.length} frames`);
+    this.eventBus?.emitEvent('replay:recording_stopped', { 
+      id: this._currentReplay.id,
+      frames: this._currentReplay.frames.length
+    });
+
+    const replay = this._currentReplay;
+    this._currentReplay = null;
+    
+    return replay;
+  }
+
+  /**
+   * Запись кадра
+   * @private
+   */
+  _recordFrame() {
+    if (!this._isRecording || !this._currentReplay || !this.bot?.entity) return;
+
+    const pos = this.bot.entity.position;
+    const frame = {
+      timestamp: Date.now() - this._currentReplay.startTime,
+      position: { x: pos.x, y: pos.y, z: pos.z },
+      rotation: { yaw: this.bot.entity.yaw, pitch: this.bot.entity.pitch },
+      action: 'move',
+      data: {
+        health: this.bot.health,
+        food: this.bot.food,
+        onGround: this.bot.entity.onGround
+      }
+    };
+
+    this._currentReplay.frames.push(frame);
+
+    // Ограничение размера
+    if (this._currentReplay.frames.length > this.maxFrames) {
+      this._currentReplay.frames.shift();
+    }
+  }
+
+  /**
+   * Запись действия
+   * @param {string} action
+   * @param {Object} [data]
+   */
+  recordAction(action, data = {}) {
+    if (!this._isRecording || !this._currentReplay) return;
+
+    const pos = this.bot.entity?.position;
+    
+    this._currentReplay.frames.push({
+      timestamp: Date.now() - this._currentReplay.startTime,
+      position: pos ? { x: pos.x, y: pos.y, z: pos.z } : null,
+      rotation: { yaw: this.bot.entity?.yaw || 0, pitch: this.bot.entity?.pitch || 0 },
+      action,
+      data
+    });
+  }
+
+  /**
+   * Воспроизведение записи
+   * @param {string} replayId
+   * @returns {Promise<boolean>}
+   */
+  async playReplay(replayId) {
+    if (this._isPlaying) {
+      this.logger?.warn('[Replay] Already playing');
+      return false;
+    }
+
+    const replay = this._loadReplay(replayId);
+    if (!replay) {
+      this.logger?.warn(`[Replay] Not found: ${replayId}`);
+      return false;
+    }
+
+    this._isPlaying = true;
+    this._playbackIndex = 0;
+
+    this.logger?.info(`[Replay] Playing: ${replayId} (${replay.frames.length} frames)`);
+    this.eventBus?.emitEvent('replay:playback_started', { id: replayId });
+
+    const startTime = Date.now();
+
+    for (const frame of replay.frames) {
+      if (!this._isPlaying) break;
+
+      // Ждём нужное время
+      const targetTime = startTime + frame.timestamp;
+      const waitTime = targetTime - Date.now();
+      if (waitTime > 0) {
+        await this._delay(waitTime);
+      }
+
+      // Выполняем действие
+      await this._executeFrame(frame);
+      this._playbackIndex++;
+    }
+
+    this._isPlaying = false;
+    this.logger?.info('[Replay] Playback completed');
+    this.eventBus?.emitEvent('replay:playback_completed', { id: replayId });
+
+    return true;
+  }
+
+  /**
+   * Выполнение кадра
+   * @param {ReplayFrame} frame
+   * @private
+   */
+  async _executeFrame(frame) {
+    if (!this.bot?.entity) return;
+
+    // Устанавливаем взгляд
+    if (frame.rotation) {
+      await this.bot.look(frame.rotation.yaw, frame.rotation.pitch, true);
+    }
+
+    // Выполняем действие
+    switch (frame.action) {
+      case 'move':
+        // Навигация к позиции
+        if (frame.position) {
+          // В реальной реализации — pathfinder
+        }
+        break;
+      case 'jump':
+        this.bot.setControlState('jump', true);
+        setTimeout(() => this.bot.setControlState('jump', false), 200);
+        break;
+      case 'attack':
+        // Атака
+        break;
+      case 'place':
+        // Размещение блока
+        break;
+    }
+  }
+
+  /**
+   * Остановка воспроизведения
+   */
+  stopPlayback() {
+    this._isPlaying = false;
+  }
+
+  /**
+   * Сохранение записи в файл
+   * @param {Replay} replay
+   * @private
+   */
+  _saveReplay(replay) {
+    try {
+      const filePath = path.join(this.replayDir, `${replay.id}.json`);
+      fs.writeFileSync(filePath, JSON.stringify(replay, null, 2));
+      this.logger?.debug(`[Replay] Saved: ${filePath}`);
+    } catch (err) {
+      this.logger?.error('[Replay] Save failed', { error: err.message });
+    }
+  }
+
+  /**
+   * Загрузка записи из файла
+   * @param {string} replayId
+   * @returns {Replay|null}
+   * @private
+   */
+  _loadReplay(replayId) {
+    try {
+      const filePath = path.join(this.replayDir, `${replayId}.json`);
+      if (!fs.existsSync(filePath)) return null;
+      
+      const data = fs.readFileSync(filePath, 'utf8');
+      return JSON.parse(data);
+    } catch (err) {
+      this.logger?.error('[Replay] Load failed', { error: err.message });
+      return null;
+    }
+  }
+
+  /**
+   * Список всех записей
+   * @returns {Array}
+   */
+  listReplays() {
+    try {
+      this._ensureDir();
+      const files = fs.readdirSync(this.replayDir).filter(f => f.endsWith('.json'));
+      
+      return files.map(f => {
+        const data = this._loadReplay(f.replace('.json', ''));
+        return data ? {
+          id: data.id,
+          name: data.name,
+          duration: data.endTime - data.startTime,
+          frames: data.frames.length
+        } : null;
+      }).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * @private
+   */
+  _ensureDir() {
+    if (!fs.existsSync(this.replayDir)) {
+      fs.mkdirSync(this.replayDir, { recursive: true });
+    }
+  }
+
+  /**
+   * @param {number} ms
+   * @private
+   */
+  _delay(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  /**
+   * Статус
+   * @returns {Object}
+   */
+  getStatus() {
+    return {
+      isRecording: this._isRecording,
+      isPlaying: this._isPlaying,
+      currentReplayId: this._currentReplay?.id,
+      playbackIndex: this._playbackIndex
+    };
+  }
+}
+
+
+================================================================================
+END OF GROUP - Total characters: 79,595
+Estimated tokens: ~19,898
+================================================================================

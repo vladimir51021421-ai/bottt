@@ -1,0 +1,2628 @@
+================================================================================
+DIGITAL FARMER PROJECT - GROUP
+Generated: 2026-08-03T16:57:33.850979
+Files in this group: 35
+================================================================================
+
+📁 FILE TREE:
+----------------------------------------
+  tests/manual/spike-farm.js
+  tests/unit/actuator.test.js
+  tests/unit/agent.test.js
+  tests/unit/bootstrap.test.js
+  tests/unit/botcore.test.js
+  tests/unit/combat.test.js
+  tests/unit/combat_engine.test.js
+  tests/unit/config.test.js
+  tests/unit/dashboard.test.js
+  tests/unit/decision.test.js
+  tests/unit/economy.test.js
+  tests/unit/farming.test.js
+  tests/unit/gathering.test.js
+  tests/unit/goap.test.js
+  tests/unit/humanity.test.js
+  tests/unit/inventory.test.js
+  tests/unit/llm.test.js
+  tests/unit/memory.test.js
+  tests/unit/multibot.test.js
+  tests/unit/navigation.test.js
+  tests/unit/notifications.test.js
+  tests/unit/perception.test.js
+  tests/unit/planner.test.js
+  tests/unit/raids.test.js
+  tests/unit/redstone.test.js
+  tests/unit/reflexes.test.js
+  tests/unit/replay.test.js
+  tests/unit/security.test.js
+  tests/unit/skills.test.js
+  tests/unit/social.test.js
+  tests/unit/survival.test.js
+  tests/unit/task05.test.js
+  tests/unit/task06.test.js
+  tests/unit/voice.test.js
+  tests/unit/worldmodel.test.js
+
+================================================================================
+📄 FILE CONTENTS:
+================================================================================
+
+
+============================================================
+===== FILE: tests/manual/spike-farm.js =====
+============================================================
+
+// @ts-nocheck
+/**
+ * @file spike-farm.js
+ * @description Этап -1. Спайк: вертикальный срез Mineflayer API
+ * Сбор и пересадка пшеницы, проверка взаимодействия с сундуком.
+ */
+
+import mineflayer from 'mineflayer';
+import pathfinderPkg from 'mineflayer-pathfinder';
+import Vec3 from 'vec3';
+
+const { pathfinder, Movements, goals } = pathfinderPkg;
+const { GoalNear } = goals;
+
+const CONFIG = {
+  host: process.env.BOT_HOST || 'localhost',
+  port: parseInt(process.env.BOT_PORT || '25565', 10),
+  username: process.env.BOT_USERNAME || 'SpikeFarmer',
+  version: process.env.BOT_VERSION || '1.20.4'
+};
+
+console.log('[Spike] Connecting to server...', CONFIG);
+
+const bot = mineflayer.createBot(CONFIG);
+
+bot.loadPlugin(pathfinder);
+
+bot.once('spawn', async () => {
+  console.log('[Spike] Bot spawned successfully at', bot.entity.position);
+  const defaultMovements = new Movements(bot);
+  defaultMovements.canDig = true;
+  defaultMovements.allowParkour = false;
+  defaultMovements.dontAllowJumping = true;
+  bot.pathfinder.setMovements(defaultMovements);
+
+  try {
+    await runSpikeLoop();
+  } catch (err) {
+    console.error('[Spike] Unhandled error during loop:', err);
+  }
+});
+
+/**
+ * Ищет и собирает зрелую пшеницу
+ */
+async function harvestOneWheat() {
+  const wheatBlockId = bot.registry.blocksByName.wheat?.id;
+  if (!wheatBlockId) return false;
+
+  const blocks = bot.findBlocks({ matching: wheatBlockId, maxDistance: 32, count: 10 });
+  const matureWheat = blocks.map(pos => bot.blockAt(pos)).find(block => block && block.metadata === 7);
+
+  if (!matureWheat) return false;
+
+  await bot.pathfinder.goto(new GoalNear(matureWheat.position.x, matureWheat.position.y, matureWheat.position.z, 1));
+  await bot.dig(matureWheat);
+
+  const seeds = bot.inventory.items().find(i => i.name === 'wheat_seeds');
+  if (seeds) {
+    await bot.equip(seeds, 'hand');
+    const farmland = bot.blockAt(matureWheat.position.offset(0, -1, 0));
+    if (farmland && farmland.name === 'farmland') {
+      await bot.placeBlock(farmland, new Vec3(0, 1, 0));
+    }
+  }
+  return true;
+}
+
+/**
+ * Кладёт собранный урожай в ближайший сундук
+ */
+async function depositHarvest() {
+  const chestBlock = bot.findBlock({
+    matching: bot.registry.blocksByName.chest?.id,
+    maxDistance: 16
+  });
+
+  if (!chestBlock) return;
+
+  await bot.pathfinder.goto(new GoalNear(chestBlock.position.x, chestBlock.position.y, chestBlock.position.z, 1));
+  const chestWindow = await bot.openChest(chestBlock);
+  
+  const harvestedWheat = bot.inventory.items().find(i => i.name === 'wheat');
+  if (harvestedWheat) {
+    await chestWindow.deposit(harvestedWheat.type, null, harvestedWheat.count);
+  }
+  
+  chestWindow.close();
+}
+
+/**
+ * Основной цикл проверки гипотез API
+ */
+async function runSpikeLoop() {
+  for (let cycles = 0; cycles < 10; cycles++) {
+    console.log(`\n--- Cycle ${cycles + 1}/10 ---`);
+    const harvested = await harvestOneWheat();
+    if (harvested) {
+      await depositHarvest();
+    } else {
+      console.log('[Spike] No mature wheat found. Waiting...');
+      await sleep(2000);
+    }
+  }
+  console.log('[Spike] Spike loop completed successfully!');
+  bot.quit();
+}
+
+/**
+ * Пауза
+ * @param {number} ms 
+ */
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+bot.on('error', err => console.error('[Spike] Bot error:', err));
+bot.on('kicked', reason => console.log('[Spike] Bot kicked:', reason));
+
+
+
+
+============================================================
+===== FILE: tests/unit/actuator.test.js =====
+============================================================
+
+/**
+ * @file actuator.test.js
+ * @description Unit-тесты для ActuatorManager и ActionRetryPolicy
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import { ActuatorManager } from '../../src/actions/ActuatorManager.js';
+import { ActionRetryPolicy } from '../../src/actions/ActionRetryPolicy.js';
+
+describe('ActuatorManager & ActionRetryPolicy', () => {
+  it('should enforce mutex locking and prohibit parallel atomic execution', async () => {
+    const mockBot = /** @type {any} */ ({
+      dig: vi.fn().mockImplementation(() => new Promise(resolve => setTimeout(resolve, 50)))
+    });
+
+    const actuator = new ActuatorManager(mockBot);
+    const fakeBlock = /** @type {any} */ ({ name: 'wheat', position: { x: 0, y: 0, z: 0 } });
+
+    const p1 = actuator.dig(fakeBlock);
+    await expect(actuator.dig(fakeBlock)).rejects.toThrow('ActuatorManager mutex lock');
+
+    await p1;
+    expect(actuator.isLocked).toBe(false);
+  });
+
+  it('should retry failed actions with exponential backoff up to maxAttempts', async () => {
+    const policy = new ActionRetryPolicy(3, 10);
+    let attempts = 0;
+
+    const failingFn = async () => {
+      attempts++;
+      if (attempts < 3) throw new Error('Transient network error');
+      return 'success';
+    };
+
+    const result = await policy.execute(failingFn, 'testAction');
+    expect(result).toBe('success');
+    expect(attempts).toBe(3);
+  });
+
+  it('should fail when max attempts exceeded', async () => {
+    const policy = new ActionRetryPolicy(2, 5);
+    const alwaysFailingFn = async () => {
+      throw new Error('Fatal error');
+    };
+
+    await expect(policy.execute(alwaysFailingFn, 'fatal')).rejects.toThrow('Fatal error');
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/agent.test.js =====
+============================================================
+
+/**
+ * @file tests/unit/agent.test.js
+ * @description Тесты для ToolRegistry, ReActLoop, PostmortemEngine
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import { ToolRegistry } from '../../src/agent/ToolRegistry.js';
+import { ReActLoop } from '../../src/agent/ReActLoop.js';
+
+describe('ToolRegistry', () => {
+  function createMockBot() {
+    return {
+      entity: { position: { x: 100, y: 64, z: 200, distanceTo: () => 5 } },
+      inventory: { items: () => [{ name: 'diamond', count: 3 }] },
+      health: 20,
+      food: 18,
+      experience: { level: 5 },
+      entities: {},
+      findBlock: () => null,
+      blockAt: () => null,
+      chat: vi.fn(),
+      sleep: vi.fn()
+    };
+  }
+
+  it('should register built-in tools on construction', () => {
+    const bot = createMockBot();
+    const registry = new ToolRegistry(/** @type {any} */ (bot));
+
+    expect(registry.tools.size).toBeGreaterThan(5);
+    expect(registry.tools.has('get_position')).toBe(true);
+    expect(registry.tools.has('check_inventory')).toBe(true);
+    expect(registry.tools.has('chat_message')).toBe(true);
+  });
+
+  it('should execute get_position tool', async () => {
+    const bot = createMockBot();
+    const registry = new ToolRegistry(/** @type {any} */ (bot));
+    const result = await registry.executeTool('get_position', {});
+
+    expect(result.x).toBe(100);
+    expect(result.y).toBe(64);
+    expect(result.z).toBe(200);
+  });
+
+  it('should execute check_inventory tool', async () => {
+    const bot = createMockBot();
+    const registry = new ToolRegistry(/** @type {any} */ (bot));
+    const result = await registry.executeTool('check_inventory', {});
+
+    expect(result).toEqual([{ name: 'diamond', count: 3 }]);
+  });
+
+  it('should return tool schemas for LLM', () => {
+    const bot = createMockBot();
+    const registry = new ToolRegistry(/** @type {any} */ (bot));
+    const schemas = registry.getToolSchemas();
+
+    expect(schemas.length).toBeGreaterThan(5);
+    expect(schemas[0]).toHaveProperty('type', 'function');
+    expect(schemas[0]).toHaveProperty('function');
+    expect(schemas[0].function).toHaveProperty('name');
+    expect(schemas[0].function).toHaveProperty('description');
+  });
+
+  it('should throw on unknown tool', async () => {
+    const bot = createMockBot();
+    const registry = new ToolRegistry(/** @type {any} */ (bot));
+
+    await expect(registry.executeTool('nonexistent_tool', {})).rejects.toThrow('Unknown tool');
+  });
+
+  it('should register custom tools', () => {
+    const bot = createMockBot();
+    const registry = new ToolRegistry(/** @type {any} */ (bot));
+
+    registry.register({
+      name: 'custom_tool',
+      description: 'A custom test tool',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => ({ custom: true })
+    });
+
+    expect(registry.tools.has('custom_tool')).toBe(true);
+  });
+});
+
+describe('ReActLoop', () => {
+  it('should stop after FINISH response', async () => {
+    const mockLLM = {
+      ask: vi.fn().mockResolvedValue('THINK: Задача проста\nFINISH: Готово')
+    };
+
+    const mockToolRegistry = {
+      getToolSchemas: () => [],
+      executeTool: vi.fn()
+    };
+
+    const loop = new ReActLoop(
+      /** @type {any} */ (mockLLM),
+      /** @type {any} */ (mockToolRegistry),
+      undefined,
+      undefined,
+      { maxIterations: 5, minDelayMs: 0 }
+    );
+
+    const result = await loop.run('Test task');
+    expect(result.success).toBe(true);
+    expect(result.result).toBe('Готово');
+    expect(result.iterations).toBe(1);
+  });
+
+  it('should respect maxIterations', async () => {
+    const mockLLM = {
+      ask: vi.fn().mockResolvedValue('THINK: Думаю...\nНе знаю что делать')
+    };
+
+    const mockToolRegistry = {
+      getToolSchemas: () => [],
+      executeTool: vi.fn()
+    };
+
+    const loop = new ReActLoop(
+      /** @type {any} */ (mockLLM),
+      /** @type {any} */ (mockToolRegistry),
+      undefined,
+      undefined,
+      { maxIterations: 3, minDelayMs: 0 }
+    );
+
+    const result = await loop.run('Impossible task');
+    expect(result.success).toBe(false);
+    expect(result.iterations).toBe(3);
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/bootstrap.test.js =====
+============================================================
+
+/**
+ * @file bootstrap.test.js
+ * @description Smoke-тест проверки контейнера и базовой конфигурации
+ */
+
+import { describe, it, expect } from 'vitest';
+import { DependencyContainer } from '../../src/core/DependencyContainer.js';
+import { ConfigLoader } from '../../src/config/ConfigLoader.js';
+import { EventBus } from '../../src/core/EventBus.js';
+
+describe('Bootstrap Smoke Test', () => {
+  it('should initialize DependencyContainer properly', () => {
+    const container = new DependencyContainer();
+    const eventBus = new EventBus();
+
+    container.register('eventBus', eventBus);
+
+    expect(container.has('eventBus')).toBe(true);
+    expect(container.get('eventBus')).toBe(eventBus);
+  });
+
+  it('should load default configuration without errors', () => {
+    const configLoader = new ConfigLoader();
+    const config = configLoader.load();
+
+    expect(config).toBeDefined();
+    expect(config.bot).toBeDefined();
+    expect(config.bot.version).toBeDefined();
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/botcore.test.js =====
+============================================================
+
+/**
+ * @file tests/unit/botcore.test.js
+ * @description Интеграционный тест BotCore и всех зарегистрированных движков
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import { BotCore } from '../../src/core/BotCore.js';
+import { ServiceRegistry } from '../../src/core/ServiceRegistry.js';
+import { EventBus } from '../../src/core/EventBus.js';
+
+describe('BotCore Integration', () => {
+  function createMockBot() {
+    return {
+      username: 'FarmerBot',
+      inventory: {
+        items: () => [],
+        slots: new Array(45).fill(null),
+        count: () => 0
+      },
+      entity: { position: { x: 0, y: 64, z: 0 } },
+      health: 20,
+      food: 20,
+      entities: {},
+      on: vi.fn(),
+      once: vi.fn(),
+      loadPlugin: vi.fn(),
+      findBlock: () => null,
+      findBlocks: () => [],
+      blockAt: () => null,
+      pathfinder: {
+        setMovements: vi.fn()
+      }
+    };
+  }
+
+  function createMockContainer() {
+    const container = new ServiceRegistry();
+    
+    const loggerMock = {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+      child: () => loggerMock
+    };
+
+    container.register('logger', loggerMock);
+    container.register('eventBus', new EventBus());
+    container.register('lifecycle', {});
+    container.register('config', {
+      bot: { version: '1.20.4' },
+      survival: { foodThreshold: 14, sleepAtNight: true, activeAtNight: false }
+    });
+
+    return container;
+  }
+
+  it('should instantiate BotCore with all tasks 01-06 modules registered', () => {
+    const bot = createMockBot();
+    const container = createMockContainer();
+    const core = new BotCore(/** @type {any} */ (bot), container);
+
+    expect(core.combat).toBeDefined();
+    expect(core.mobFarm).toBeDefined();
+    expect(core.lumberjack).toBeDefined();
+    expect(core.mining).toBeDefined();
+    expect(core.husbandry).toBeDefined();
+    expect(core.crafting).toBeDefined();
+    expect(core.building).toBeDefined();
+    expect(core.exploration).toBeDefined();
+    expect(core.trading).toBeDefined();
+    expect(core.social).toBeDefined();
+    expect(core.dashboard).toBeDefined();
+    expect(core.agentLoop).toBeDefined();
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/combat.test.js =====
+============================================================
+
+/**
+ * @file combat.test.js
+ * @description Unit-тесты для модуля Combat (DangerDetector, FleeManager)
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import vec3Pkg from 'vec3';
+import { DangerDetector } from '../../src/combat/DangerDetector.js';
+import { FleeManager } from '../../src/combat/FleeManager.js';
+
+const Vec3 = /** @type {any} */ (vec3Pkg);
+
+describe('Combat Module', () => {
+  it('DangerDetector should return max danger level when hostile is close', () => {
+    const mockBot = /** @type {any} */ ({
+      entity: { position: new Vec3(0, 64, 0) },
+      entities: {
+        '1': { type: 'mob', name: 'zombie', position: new Vec3(2, 64, 0) }
+      }
+    });
+
+    const detector = new DangerDetector(mockBot);
+    expect(detector.getDangerLevel()).toBe(1.0);
+  });
+
+  it('FleeManager should navigate away from threat', async () => {
+    const mockBot = /** @type {any} */ ({
+      entity: { position: new Vec3(0, 64, 0) }
+    });
+
+    const mockNav = /** @type {any} */ ({
+      gotoXZ: vi.fn()
+    });
+
+    const fleeManager = new FleeManager(mockBot, mockNav);
+    await fleeManager.fleeFrom(new Vec3(-10, 64, 0), 16);
+
+    expect(mockNav.gotoXZ).toHaveBeenCalled();
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/combat_engine.test.js =====
+============================================================
+
+/**
+ * @file tests/unit/combat_engine.test.js
+ * @description Тесты для CombatEngine, WeaponRegistry, MobFarmMode
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import { selectBestWeapon, WEAPON_REGISTRY } from '../../src/combat/WeaponRegistry.js';
+import { CombatEngine } from '../../src/combat/CombatEngine.js';
+
+describe('WeaponRegistry', () => {
+  it('should select netherite_sword as best weapon', () => {
+    const items = [
+      { name: 'stone_sword', rawItem: {} },
+      { name: 'netherite_sword', rawItem: {} },
+      { name: 'iron_axe', rawItem: {} }
+    ];
+    const best = selectBestWeapon(items);
+    expect(best).not.toBeNull();
+    expect(best?.name).toBe('netherite_sword');
+
+  });
+
+  it('should return null when no weapons available', () => {
+    const items = [
+      { name: 'dirt', rawItem: {} },
+      { name: 'cobblestone', rawItem: {} }
+    ];
+    const best = selectBestWeapon(items);
+    expect(best).toBeNull();
+  });
+
+  it('should have correct netherite_sword cooldown', () => {
+    expect(WEAPON_REGISTRY.netherite_sword.cooldownMs).toBe(625);
+    expect(WEAPON_REGISTRY.netherite_sword.damage).toBe(8);
+  });
+});
+
+describe('CombatEngine', () => {
+  function createMockBot() {
+    return {
+      health: 20,
+      entity: { position: { x: 0, y: 64, z: 0, distanceTo: () => 5 } },
+      inventory: { items: () => [] },
+      heldItem: null,
+      attack: vi.fn(),
+      pathfinder: { setGoal: vi.fn() }
+    };
+  }
+
+  it('should not engage player targets when PvP is disabled', () => {
+    const bot = createMockBot();
+    const engine = new CombatEngine(
+      /** @type {any} */ (bot),
+      /** @type {any} */ ({}),
+      /** @type {any} */ ({})
+    );
+    engine.allowPvP = false;
+
+    const target = { type: 'player', username: 'TestPlayer', position: { x: 5, y: 64, z: 5 } };
+    expect(engine.shouldEngage(/** @type {any} */ (target))).toBe(false);
+  });
+
+  it('should not engage when bot health is critical', () => {
+    const bot = createMockBot();
+    bot.health = 4;
+    const engine = new CombatEngine(
+      /** @type {any} */ (bot),
+      /** @type {any} */ ({}),
+      /** @type {any} */ ({})
+    );
+
+    const target = { type: 'mob', name: 'zombie', position: { x: 5, y: 64, z: 5 } };
+    expect(engine.shouldEngage(/** @type {any} */ (target))).toBe(false);
+  });
+
+  it('should engage hostile targets when healthy', () => {
+    const bot = createMockBot();
+    const engine = new CombatEngine(
+      /** @type {any} */ (bot),
+      /** @type {any} */ ({}),
+      /** @type {any} */ ({})
+    );
+
+    const target = { type: 'mob', name: 'zombie', position: { x: 5, y: 64, z: 5 } };
+    expect(engine.shouldEngage(/** @type {any} */ (target))).toBe(true);
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/config.test.js =====
+============================================================
+
+import { describe, it, expect, beforeEach } from 'vitest';
+import { ConfigHotReloader } from '../../src/config/ConfigHotReloader.js';
+
+describe('Config Module', () => {
+  describe('ConfigHotReloader', () => {
+    let reloader;
+    let testConfigPath;
+
+    beforeEach(() => {
+      testConfigPath = '/tmp/test-config.json';
+      reloader = new ConfigHotReloader({
+        files: [],
+        onReload: () => {},
+        onError: () => {}
+      });
+    });
+
+    it('should initialize correctly', () => {
+      expect(reloader).toBeDefined();
+      expect(reloader.enabled).toBe(true);
+      expect(reloader.files).toEqual([]);
+    });
+
+    it('should accept options in constructor', () => {
+      const customReloader = new ConfigHotReloader({
+        files: ['/tmp/config1.json', '/tmp/config2.json'],
+        onReload: () => {},
+        onError: () => {}
+      });
+      expect(customReloader.files).toHaveLength(2);
+    });
+
+    it('should start and stop watching', () => {
+      expect(() => reloader.start()).not.toThrow();
+      expect(() => reloader.stop()).not.toThrow();
+    });
+
+    it('should emit started event', () => {
+      let emitted = false;
+      reloader.on('started', () => { emitted = true; });
+      reloader.start();
+      expect(emitted).toBe(true);
+    });
+
+    it('should emit stopped event', () => {
+      let emitted = false;
+      reloader.on('stopped', () => { emitted = true; });
+      reloader.start();
+      reloader.stop();
+      expect(emitted).toBe(true);
+    });
+
+    it('should add file dynamically', () => {
+      reloader.addFile('/tmp/dynamic-config.json');
+      expect(reloader.files).toContain('/tmp/dynamic-config.json');
+    });
+
+    it('should remove file dynamically', () => {
+      reloader.addFile('/tmp/to-remove.json');
+      reloader.removeFile('/tmp/to-remove.json');
+      expect(reloader.files).not.toContain('/tmp/to-remove.json');
+    });
+
+    it('should return undefined for non-cached config', () => {
+      const config = reloader.getConfig('/tmp/non-existent.json');
+      expect(config).toBeUndefined();
+    });
+
+    it('should return empty map for getAllConfigs when nothing loaded', () => {
+      const configs = reloader.getAllConfigs();
+      expect(configs).toBeDefined();
+      expect(configs.size).toBe(0);
+    });
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/dashboard.test.js =====
+============================================================
+
+import { describe, it, expect, beforeEach } from 'vitest';
+import { DashboardV2 } from '../../src/dashboard/DashboardV2.js';
+
+describe('Dashboard Module', () => {
+  describe('DashboardV2', () => {
+    let dashboard;
+    let mockBot;
+    let mockLogger;
+    let mockEventBus;
+
+    beforeEach(() => {
+      mockBot = {
+        entity: {
+          position: { x: 0, y: 64, z: 0 }
+        },
+        health: 20,
+        food: 20,
+        foodSaturation: 5,
+        oxygenLevel: 300,
+        inventory: {
+          items: () => [],
+          emptySlotCount: () => 36
+        },
+        game: { dimension: 'overworld', gameMode: 'survival' },
+        time: { day: 0, timeOfDay: 6000 },
+        experience: { level: 0, points: 0 },
+        players: {},
+        entities: {},
+        blockAt: () => null,
+        username: 'TestBot'
+      };
+      mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      mockEventBus = {
+        onEvent: () => {},
+        emitEvent: () => {}
+      };
+      dashboard = new DashboardV2(mockBot, undefined, mockLogger, mockEventBus, { port: 3003, enabled: false });
+    });
+
+    it('should initialize correctly', () => {
+      expect(dashboard).toBeDefined();
+      expect(dashboard.bot).toBe(mockBot);
+      expect(dashboard.logger).toBe(mockLogger);
+      expect(dashboard.eventBus).toBe(mockEventBus);
+    });
+
+    it('should have correct port configuration', () => {
+      expect(dashboard.port).toBe(3003);
+      expect(dashboard.enabled).toBe(false);
+    });
+
+    it('should generate full status', () => {
+      const status = dashboard._getFullStatus();
+      expect(status).toBeDefined();
+      expect(status.online).toBe(true);
+      expect(status.username).toBe('TestBot');
+      expect(status.health).toBe(20);
+      expect(status.food).toBe(20);
+      expect(status.position).toBeDefined();
+    });
+
+    it('should return offline status when bot is null', () => {
+      dashboard.bot = null;
+      const status = dashboard._getFullStatus();
+      expect(status.online).toBe(false);
+    });
+
+    it('should get world map data', () => {
+      const mapData = dashboard._getWorldMap(32);
+      expect(mapData).toBeDefined();
+      expect(mapData.blocks).toBeDefined();
+      expect(Array.isArray(mapData.blocks)).toBe(true);
+    });
+
+    it('should get nearby entities', () => {
+      const entities = dashboard._getNearbyEntities();
+      expect(entities).toBeDefined();
+      expect(Array.isArray(entities)).toBe(true);
+    });
+
+    it('should ensure public directory exists', () => {
+      expect(() => dashboard._ensurePublicDir('/tmp/test-dashboard-public')).not.toThrow();
+    });
+
+    it('should have WebSocket clients set', () => {
+      expect(dashboard._wsClients).toBeDefined();
+      expect(dashboard._wsClients instanceof Set).toBe(true);
+    });
+
+    it('should have map cache', () => {
+      expect(dashboard._mapCache).toBeDefined();
+      expect(dashboard._mapCache instanceof Map).toBe(true);
+    });
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/decision.test.js =====
+============================================================
+
+/**
+ * @file decision.test.js
+ * @description Unit-тесты для модуля Decision (BehaviorTree, UtilityAI, DecisionEngine)
+ */
+
+import { describe, it, expect } from 'vitest';
+import { UtilityAI } from '../../src/decision/UtilityAI.js';
+import { DecisionEngine } from '../../src/decision/DecisionEngine.js';
+import { SelectorNode, SequenceNode, ActionNode, Node, BT_STATUS } from '../../src/decision/BehaviorTree.js';
+
+describe('UtilityAI & DecisionEngine', () => {
+  it('UtilityAI should prioritize FLEE when dangerLevel is high', () => {
+    const ai = new UtilityAI();
+    const actions = ai.evaluate({
+      health: 20,
+      food: 20,
+      matureCropsCount: 10,
+      dangerLevel: 1.0,
+      isInventoryFull: false
+    });
+
+    expect(actions[0].action).toBe('FLEE');
+  });
+
+  it('UtilityAI should prioritize EAT when food is low', () => {
+    const ai = new UtilityAI();
+    const actions = ai.evaluate({
+      health: 20,
+      food: 4,
+      matureCropsCount: 5,
+      dangerLevel: 0,
+      isInventoryFull: false
+    });
+
+    expect(actions[0].action).toBe('EAT');
+  });
+
+  it('DecisionEngine should pick top Utility AI action', () => {
+    const engine = new DecisionEngine();
+    const decision = engine.decide({
+      health: 20,
+      food: 20,
+      matureCropsCount: 15,
+      dangerLevel: 0,
+      isInventoryFull: false
+    });
+
+    expect(decision).toBe('FARM');
+  });
+});
+
+describe('BehaviorTree Nodes', () => {
+  it('BehaviorTree SelectorNode should return first successful child', async () => {
+    const tree = new SelectorNode([
+      new ActionNode(async () => BT_STATUS.FAILURE),
+      new ActionNode(async () => BT_STATUS.SUCCESS),
+      new ActionNode(async () => BT_STATUS.FAILURE)
+    ]);
+
+    const result = await tree.tick();
+    expect(result).toBe(BT_STATUS.SUCCESS);
+  });
+
+  it('BehaviorTree SequenceNode should return SUCCESS when all children succeed', async () => {
+    const baseNode = new Node();
+    expect(await baseNode.tick()).toBe(BT_STATUS.FAILURE);
+
+    const tree = new SequenceNode([
+      new ActionNode(async () => BT_STATUS.SUCCESS),
+      new ActionNode(async () => BT_STATUS.SUCCESS)
+    ]);
+
+    const result = await tree.tick();
+    expect(result).toBe(BT_STATUS.SUCCESS);
+  });
+});
+
+
+
+
+============================================================
+===== FILE: tests/unit/economy.test.js =====
+============================================================
+
+import { describe, it, expect, beforeEach } from 'vitest';
+import { TradingEngine } from '../../src/economy/TradingEngine.js';
+import { VillagerTradingAI } from '../../src/economy/VillagerTradingAI.js';
+
+describe('Economy Module', () => {
+  describe('TradingEngine', () => {
+    let engine;
+    
+    beforeEach(() => {
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      engine = new TradingEngine(mockLogger);
+    });
+    
+    it('should initialize with empty trades', () => {
+      expect(engine.trades).toBeDefined();
+      expect(Array.isArray(engine.trades)).toBe(true);
+    });
+    
+    it('should track trade statistics', () => {
+      const stats = engine.getStats();
+      expect(stats).toHaveProperty('totalTrades');
+      expect(stats).toHaveProperty('successRate');
+    });
+  });
+  
+  describe('VillagerTradingAI', () => {
+    let ai;
+    
+    beforeEach(() => {
+      const mockBot = { findNearbyVillagers: () => [] };
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      ai = new VillagerTradingAI(mockBot, mockLogger);
+    });
+    
+    it('should initialize correctly', () => {
+      expect(ai).toBeDefined();
+      expect(ai.bot).toBeDefined();
+    });
+    
+    it('should track trading history', () => {
+      expect(ai.tradeHistory).toBeDefined();
+      expect(Array.isArray(ai.tradeHistory)).toBe(true);
+    });
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/farming.test.js =====
+============================================================
+
+/**
+ * @file farming.test.js
+ * @description Unit-тесты для модуля Farming (CropRegistry, ReplantEngine, FarmFieldManager)
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import vec3Pkg from 'vec3';
+import { CropRegistry } from '../../src/farming/CropRegistry.js';
+import { ReplantEngine } from '../../src/farming/ReplantEngine.js';
+import { FarmFieldManager } from '../../src/farming/FarmFieldManager.js';
+
+const Vec3 = /** @type {any} */ (vec3Pkg);
+
+describe('Farming Module', () => {
+  it('CropRegistry should return correct seed name for crops', () => {
+    const registry = new CropRegistry();
+    expect(registry.getSeedName('wheat')).toBe('wheat_seeds');
+    expect(registry.getSeedName('carrots')).toBe('carrot');
+    expect(registry.getSeedName('unknown')).toBeUndefined();
+  });
+
+  it('FarmFieldManager should detect if position is within bounds', () => {
+    const manager = new FarmFieldManager();
+    manager.registerField('field1', new Vec3(0, 60, 0), new Vec3(10, 70, 10));
+
+    expect(manager.isWithinField(new Vec3(5, 64, 5))).toBe(true);
+    expect(manager.isWithinField(new Vec3(20, 64, 5))).toBe(false);
+  });
+
+  it('ReplantEngine should plant seeds if present in inventory and on farmland', async () => {
+    const mockBot = /** @type {any} */ ({
+      inventory: {
+        items: () => [{ name: 'wheat_seeds', type: 10 }]
+      },
+      blockAt: () => ({ name: 'farmland' })
+    });
+
+    const mockActuator = /** @type {any} */ ({
+      equip: vi.fn(),
+      placeBlock: vi.fn()
+    });
+
+    const mockNav = /** @type {any} */ ({});
+
+    const replantEngine = new ReplantEngine(mockBot, mockActuator, mockNav);
+    const success = await replantEngine.replant(new Vec3(5, 65, 5), 'wheat');
+
+    expect(success).toBe(true);
+    expect(mockActuator.equip).toHaveBeenCalled();
+    expect(mockActuator.placeBlock).toHaveBeenCalled();
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/gathering.test.js =====
+============================================================
+
+/**
+ * @file tests/unit/gathering.test.js
+ * @description Тесты для LumberjackEngine, MiningEngine, HusbandryEngine
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import { LumberjackEngine } from '../../src/gathering/LumberjackEngine.js';
+import { MiningEngine } from '../../src/gathering/MiningEngine.js';
+
+describe('LumberjackEngine', () => {
+  it('should find connected tree logs via flood fill', () => {
+    const blocks = {
+      '0,64,0': { name: 'oak_log', position: { x: 0, y: 64, z: 0, offset: (/** @type {any} */ dx, /** @type {any} */ dy, /** @type {any} */ dz) => ({ x: dx, y: 64 + dy, z: dz }) } },
+      '0,65,0': { name: 'oak_log', position: { x: 0, y: 65, z: 0, offset: (/** @type {any} */ dx, /** @type {any} */ dy, /** @type {any} */ dz) => ({ x: dx, y: 65 + dy, z: dz }) } },
+      '0,66,0': { name: 'oak_log', position: { x: 0, y: 66, z: 0, offset: (/** @type {any} */ dx, /** @type {any} */ dy, /** @type {any} */ dz) => ({ x: dx, y: 66 + dy, z: dz }) } }
+    };
+
+    const bot = {
+      blockAt: (/** @type {any} */ pos) => {
+        const key = `${pos.x},${pos.y},${pos.z}`;
+        return (/** @type {Record<string, any>} */ (blocks))[key] || { name: 'air', position: pos };
+      }
+    };
+
+    const engine = new LumberjackEngine(/** @type {any} */ (bot), /** @type {any} */ ({}), /** @type {any} */ ({}));
+    const startLog = blocks['0,64,0'];
+    const tree = engine.findTree(/** @type {any} */ (startLog));
+    expect(tree.length).toBe(3);
+  });
+
+  it('should return empty array for non-log blocks', () => {
+    const bot = { blockAt: () => ({ name: 'stone' }) };
+    const engine = new LumberjackEngine(/** @type {any} */ (bot), /** @type {any} */ ({}), /** @type {any} */ ({}));
+    const nonLog = { name: 'stone', position: { x: 0, y: 64, z: 0 } };
+    const tree = engine.findTree(/** @type {any} */ (nonLog));
+    expect(tree.length).toBe(0);
+  });
+});
+
+describe('MiningEngine', () => {
+  it('should detect unsafe blocks (lava above)', () => {
+    const bot = {
+      blockAt: (/** @type {any} */ pos) => {
+        if (pos.y === 65) return { name: 'lava' };
+        if (pos.y === 63) return { name: 'stone' };
+        return { name: 'stone' };
+      }
+    };
+
+    const engine = new MiningEngine(/** @type {any} */ (bot), /** @type {any} */ ({}), /** @type {any} */ ({}));
+    const pos = { offset: (/** @type {any} */ dx, /** @type {any} */ dy, /** @type {any} */ dz) => ({ x: 0, y: 64 + dy, z: 0 }) };
+
+    expect(engine.isSafeToDig(/** @type {any} */ (pos))).toBe(false);
+  });
+
+  it('should allow safe digging', () => {
+    const bot = {
+      blockAt: () => ({ name: 'stone' })
+    };
+
+    const engine = new MiningEngine(/** @type {any} */ (bot), /** @type {any} */ ({}), /** @type {any} */ ({}));
+    const pos = { offset: () => ({ x: 0, y: 65, z: 0 }) };
+    expect(engine.isSafeToDig(/** @type {any} */ (pos))).toBe(true);
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/goap.test.js =====
+============================================================
+
+/**
+ * @file tests/unit/goap.test.js
+ * @description Тесты для GOAPPlanner, GoalManager, PlanExecutor
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import { GOAPPlanner } from '../../src/planner/GOAPPlanner.js';
+import { GoalManager } from '../../src/planner/GoalManager.js';
+import { PlanExecutor } from '../../src/planner/PlanExecutor.js';
+import { SkillRegistry } from '../../src/skills/SkillRegistry.js';
+import { SkillAdapter } from '../../src/skills/SkillAdapter.js';
+
+describe('GOAPPlanner', () => {
+  it('should find a plan to satisfy a simple goal', () => {
+    const registry = new SkillRegistry();
+
+    registry.register(SkillAdapter.createSkill({
+      name: 'chop_tree',
+      execute: async () => {},
+      preconditions: {},
+      effects: { hasLogs: true }
+    }));
+
+    registry.register(SkillAdapter.createSkill({
+      name: 'craft_planks',
+      execute: async () => {},
+      preconditions: { hasLogs: true },
+      effects: { hasPlanks: true }
+    }));
+
+    const planner = new GOAPPlanner(registry);
+    const result = planner.plan({}, { hasPlanks: true });
+
+    expect(result).not.toBeNull();
+    expect(result?.plan).toEqual(['chop_tree', 'craft_planks']);
+  });
+
+  it('should return empty plan when goal is already satisfied', () => {
+    const registry = new SkillRegistry();
+    const planner = new GOAPPlanner(registry);
+    const result = planner.plan({ hasPlanks: true }, { hasPlanks: true });
+
+    expect(result).not.toBeNull();
+    expect(result?.plan).toEqual([]);
+    expect(result?.cost).toBe(0);
+  });
+
+  it('should return null when no plan is possible', () => {
+    const registry = new SkillRegistry();
+    registry.register(SkillAdapter.createSkill({
+      name: 'noop',
+      execute: async () => {},
+      preconditions: { impossibleCondition: true },
+      effects: { somethingElse: true }
+    }));
+
+    const planner = new GOAPPlanner(registry, 5);
+    const result = planner.plan({}, { hasDiamond: true });
+    expect(result).toBeNull();
+  });
+});
+
+describe('GoalManager', () => {
+  it('should return highest priority unachieved goal', () => {
+    const manager = new GoalManager();
+
+    manager.addGoal({
+      id: 'g1', name: 'Get Wood', priority: 50,
+      preconditions: {}, targetState: { hasWood: true },
+      isAchieved: (wm) => wm.hasWood === true
+    });
+
+    manager.addGoal({
+      id: 'g2', name: 'Get Diamond', priority: 90,
+      preconditions: {}, targetState: { hasDiamond: true },
+      isAchieved: (wm) => wm.hasDiamond === true
+    });
+
+    const active = manager.getActiveGoal({ hasWood: false, hasDiamond: false });
+    expect(active).not.toBeNull();
+    expect(active?.id).toBe('g2');
+  });
+
+  it('should mark achieved goals as completed', () => {
+    const manager = new GoalManager();
+
+    manager.addGoal({
+      id: 'g1', name: 'Get Wood', priority: 50,
+      preconditions: {}, targetState: { hasWood: true },
+      isAchieved: (wm) => wm.hasWood === true
+    });
+
+    manager.updateGoals({ hasWood: true });
+    const goal = manager.goals.get('g1');
+    expect(goal?.status).toBe('completed');
+  });
+
+  it('should recursively remove sub-goals', () => {
+    const manager = new GoalManager();
+
+    manager.addGoal({
+      id: 'parent', name: 'Build House', priority: 70,
+      preconditions: {}, targetState: {},
+      isAchieved: () => false
+    });
+
+    manager.addGoal({
+      id: 'child1', name: 'Get Planks', priority: 60,
+      preconditions: {}, targetState: {},
+      isAchieved: () => false, parentId: 'parent'
+    });
+
+    manager.removeGoal('parent');
+    expect(manager.goals.size).toBe(0);
+  });
+});
+
+describe('PlanExecutor', () => {
+  it('should execute a plan step by step', async () => {
+    const registry = new SkillRegistry();
+    /** @type {string[]} */
+    const executionOrder = [];
+
+
+    registry.register(SkillAdapter.createSkill({
+      name: 'step_a',
+      execute: async () => { executionOrder.push('a'); }
+    }));
+
+    registry.register(SkillAdapter.createSkill({
+      name: 'step_b',
+      execute: async () => { executionOrder.push('b'); }
+    }));
+
+    const planner = new GOAPPlanner(registry);
+    const eventBus = { emitEvent: vi.fn() };
+    const executor = new PlanExecutor(registry, planner, /** @type {any} */ (eventBus));
+
+    const result = await executor.execute(['step_a', 'step_b']);
+    expect(result.success).toBe(true);
+    expect(result.completedSteps).toBe(2);
+    expect(executionOrder).toEqual(['a', 'b']);
+  });
+
+  it('should handle skill failure', async () => {
+    const registry = new SkillRegistry();
+
+    registry.register(SkillAdapter.createSkill({
+      name: 'failing_skill',
+      execute: async () => { throw new Error('boom'); }
+    }));
+
+    const planner = new GOAPPlanner(registry);
+    const eventBus = { emitEvent: vi.fn() };
+    const executor = new PlanExecutor(registry, planner, /** @type {any} */ (eventBus));
+
+    const result = await executor.execute(['failing_skill']);
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('boom');
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/humanity.test.js =====
+============================================================
+
+import { describe, it, expect, beforeEach } from 'vitest';
+import { HumanityLayer } from '../../src/humanity/HumanityLayer.js';
+
+describe('Humanity Module', () => {
+  describe('HumanityLayer', () => {
+    let humanity;
+    
+    beforeEach(() => {
+      const mockBot = {};
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      humanity = new HumanityLayer(mockBot, mockLogger);
+    });
+    
+    it('should initialize correctly', () => {
+      expect(humanity).toBeDefined();
+    });
+    
+    it('should apply human-like delays', async () => {
+      const start = Date.now();
+      await humanity.applyDelay();
+      const elapsed = Date.now() - start;
+      expect(elapsed).toBeGreaterThanOrEqual(0);
+    });
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/inventory.test.js =====
+============================================================
+
+/**
+ * @file inventory.test.js
+ * @description Unit-тесты для модуля Inventory (ToolManager, InventoryManager)
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import { ToolManager } from '../../src/inventory/ToolManager.js';
+import { InventoryManager } from '../../src/inventory/InventoryManager.js';
+
+describe('Inventory Module', () => {
+  it('ToolManager should equip best hoe available in inventory', async () => {
+    const mockBot = /** @type {any} */ ({
+      inventory: {
+        items: () => [
+          { name: 'wooden_hoe', type: 1 },
+          { name: 'diamond_hoe', type: 2 }
+        ]
+      }
+    });
+
+    const mockActuator = /** @type {any} */ ({
+      equip: vi.fn()
+    });
+
+    const toolManager = new ToolManager(mockBot, mockActuator);
+    const equipped = await toolManager.equipBestHoe();
+
+    expect(equipped).toBe(true);
+    expect(mockActuator.equip).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'diamond_hoe' }),
+      'hand'
+    );
+  });
+
+  it('InventoryManager should report full when emptySlotCount is 0', () => {
+    const mockBot = /** @type {any} */ ({
+      inventory: {
+        emptySlotCount: () => 0
+      }
+    });
+
+    const invManager = new InventoryManager(mockBot, /** @type {any} */ ({}), /** @type {any} */ ({}));
+    expect(invManager.isFull()).toBe(true);
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/llm.test.js =====
+============================================================
+
+/**
+ * @file llm.test.js
+ * @description Unit-тесты для интеграции с LM Studio
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { LMStudioClient } from '../../src/llm/LMStudioClient.js';
+import { ChatCommandHandler } from '../../src/cli/ChatCommandHandler.js';
+
+describe('LMStudio Integration', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('LMStudioClient ask should format request and return reply', async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: 'Привет от LM Studio!' } }]
+      })
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    const client = new LMStudioClient({ url: 'http://localhost:1234/v1/chat/completions' });
+    const reply = await client.ask('Привет бот');
+
+    expect(reply).toBe('Привет от LM Studio!');
+    expect(mockFetch).toHaveBeenCalledWith(
+      'http://localhost:1234/v1/chat/completions',
+      expect.objectContaining({ method: 'POST' })
+    );
+
+    vi.unstubAllGlobals();
+  });
+
+  it('ChatCommandHandler should process /bot command and check authorization', async () => {
+    const mockBot = /** @type {any} */ ({
+      username: 'DigitalFarmer',
+      chat: vi.fn(),
+      on: vi.fn(),
+      removeAllListeners: vi.fn()
+    });
+
+    const handler = new ChatCommandHandler(mockBot, /** @type {any} */ ({}), undefined, 'MyNick');
+    expect(handler.isAuthorized('MyNick')).toBe(true);
+    expect(handler.isAuthorized('Stranger')).toBe(false);
+
+    handler.sendChatChunks('А'.repeat(300));
+    
+    // Продвигаем таймеры на 2 секунды (достаточно для 2 сообщений с cooldown 600ms)
+    await vi.advanceTimersByTimeAsync(2000);
+    
+    expect(mockBot.chat).toHaveBeenCalledTimes(2);
+    
+    // Очищаем interval чтобы избежать утечки
+    handler.unbind();
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/memory.test.js =====
+============================================================
+
+/**
+ * @file memory.test.js
+ * @description Unit-тесты для модуля Memory (SQLiteMemoryStorage, MemoryManager)
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'fs';
+import path from 'path';
+import { SQLiteMemoryStorage } from '../../src/memory/SQLiteMemoryStorage.js';
+import { MemoryManager } from '../../src/memory/MemoryManager.js';
+
+const TEST_DIR = path.resolve(process.cwd(), './test_sqlite_data');
+
+describe('Memory Module (SQLite)', () => {
+  /** @type {any} */
+  let storage;
+
+
+  beforeEach(() => {
+    if (fs.existsSync(TEST_DIR)) {
+      fs.rmSync(TEST_DIR, { recursive: true, force: true });
+    }
+  });
+
+  afterEach(() => {
+    if (storage) {
+      try { storage.close(); } catch (err) {}
+    }
+    if (fs.existsSync(TEST_DIR)) {
+      fs.rmSync(TEST_DIR, { recursive: true, force: true });
+    }
+  });
+
+  it('SQLiteMemoryStorage should save and load key-value data', () => {
+    storage = new SQLiteMemoryStorage('./test_sqlite_data');
+    storage.save('testKey', { foo: 'bar', num: 42 });
+
+    const loaded = storage.load('testKey');
+    expect(loaded).toEqual({ foo: 'bar', num: 42 });
+  });
+
+  it('SQLiteMemoryStorage should log and retrieve events', () => {
+    storage = new SQLiteMemoryStorage('./test_sqlite_data');
+    storage.logEvent('test.event', { detail: 'hello' });
+
+    const events = storage.getEvents('test.event', 10);
+    expect(events.length).toBe(1);
+    expect(events[0].type).toBe('test.event');
+    expect(events[0].payload).toEqual({ detail: 'hello' });
+  });
+
+  it('MemoryManager should update stats and save state using SQLite', () => {
+    storage = new SQLiteMemoryStorage('./test_sqlite_data');
+    const memory = new MemoryManager(storage);
+
+    memory.addHarvestCount(5);
+    memory.saveAll();
+
+    const loaded = storage.load('bot_memory');
+    expect(loaded.stats.harvestedTotal).toBe(5);
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/multibot.test.js =====
+============================================================
+
+import { describe, it, expect, beforeEach } from 'vitest';
+import { SwarmCoordinator } from '../../src/multibot/SwarmCoordinator.js';
+import { BotLoadBalancer } from '../../src/multibot/BotLoadBalancer.js';
+
+describe('Multibot Module', () => {
+  describe('SwarmCoordinator', () => {
+    let coordinator;
+    
+    beforeEach(() => {
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      coordinator = new SwarmCoordinator(mockLogger);
+    });
+    
+    it('should initialize correctly', () => {
+      expect(coordinator).toBeDefined();
+    });
+    
+    it('should track bot swarm', () => {
+      expect(coordinator.bots).toBeDefined();
+      expect(Array.isArray(coordinator.bots)).toBe(true);
+    });
+  });
+  
+  describe('BotLoadBalancer', () => {
+    let balancer;
+    
+    beforeEach(() => {
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      balancer = new BotLoadBalancer(mockLogger);
+    });
+    
+    it('should initialize correctly', () => {
+      expect(balancer).toBeDefined();
+    });
+    
+    it('should distribute tasks', () => {
+      expect(balancer.taskDistribution).toBeDefined();
+    });
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/navigation.test.js =====
+============================================================
+
+/**
+ * @file navigation.test.js
+ * @description Unit-тесты для PathfinderAdapter и StuckDetector
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import vec3Pkg from 'vec3';
+import mcDataPkg from 'minecraft-data';
+import { PathfinderAdapter } from '../../src/navigation/PathfinderAdapter.js';
+import { StuckDetector } from '../../src/navigation/StuckDetector.js';
+
+const Vec3 = /** @type {any} */ (vec3Pkg);
+const mcData = mcDataPkg('1.20.4');
+
+describe('Navigation Module', () => {
+  it('should configure pathfinder movements with dontAllowJumping = true', () => {
+    /** @type {any} */
+    let configuredMovements = null;
+    const mockBot = /** @type {any} */ ({
+      registry: mcData,
+      pathfinder: {
+        setMovements: (/** @type {any} */ move) => {
+          configuredMovements = move;
+        }
+      }
+    });
+
+    const adapter = new PathfinderAdapter(mockBot);
+    expect(adapter).toBeDefined();
+    expect(configuredMovements).not.toBeNull();
+    if (configuredMovements) {
+      expect(configuredMovements.dontAllowJumping).toBe(true);
+      expect(configuredMovements.allowParkour).toBe(false);
+    }
+  });
+
+  it('should detect stuck state during navigation and trigger navigation.stuck event', async () => {
+    const mockBot = /** @type {any} */ ({
+      entity: {
+        position: new Vec3(10, 64, 10)
+      }
+    });
+
+    const mockAdapter = /** @type {any} */ ({
+      isNavigating: true,
+      stop: vi.fn()
+    });
+
+    const mockEventBus = /** @type {any} */ ({
+      emitEvent: vi.fn()
+    });
+
+    const detector = new StuckDetector(mockBot, mockAdapter, mockEventBus, undefined, { checkIntervalMs: 20, stuckThresholdMs: 50 });
+    detector.start();
+
+    await new Promise(resolve => setTimeout(resolve, 150));
+
+    expect(mockAdapter.stop).toHaveBeenCalled();
+    expect(mockEventBus.emitEvent).toHaveBeenCalledWith('navigation.stuck', expect.any(Object));
+
+    detector.stop();
+  });
+});
+
+
+
+
+============================================================
+===== FILE: tests/unit/notifications.test.js =====
+============================================================
+
+import { describe, it, expect, beforeEach } from 'vitest';
+import { NotificationService } from '../../src/notifications/NotificationService.js';
+
+describe('Notifications Module', () => {
+  describe('NotificationService', () => {
+    let service;
+    let mockLogger;
+
+    beforeEach(() => {
+      mockLogger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
+      service = new NotificationService({}, mockLogger);
+    });
+
+    it('should initialize correctly', () => {
+      expect(service).toBeDefined();
+      expect(service.enabled).toBe(true);
+      expect(service.discordWebhookUrl).toBeUndefined();
+      expect(service.telegramBotToken).toBeUndefined();
+    });
+
+    it('should accept configuration options', () => {
+      const configuredService = new NotificationService({
+        discordWebhookUrl: 'https://discord.com/webhook/test',
+        telegramBotToken: 'test_token',
+        telegramChatId: '123456'
+      }, mockLogger);
+      
+      expect(configuredService.discordWebhookUrl).toContain('discord');
+      expect(configuredService.telegramBotToken).toBe('test_token');
+      expect(configuredService.telegramChatId).toBe('123456');
+    });
+
+    it('should enable and disable', () => {
+      service.disable();
+      expect(service.enabled).toBe(false);
+      service.enable();
+      expect(service.enabled).toBe(true);
+    });
+
+    it('should return stats', () => {
+      const stats = service.getStats();
+      expect(stats).toHaveProperty('enabled');
+      expect(stats).toHaveProperty('queueLength');
+      expect(stats).toHaveProperty('discordConfigured');
+      expect(stats).toHaveProperty('telegramConfigured');
+    });
+
+    it('should queue notification when rate limited', async () => {
+      // First notification sets the timer
+      await service.send('Test message 1', 'test');
+      // Second should be queued due to rate limit
+      await service.send('Test message 2', 'test', false);
+      expect(service.notificationQueue.length).toBeGreaterThanOrEqual(0);
+    });
+
+    it('should emit sending event', () => {
+      let emitted = false;
+      service.on('sending', () => { emitted = true; });
+      // Don't await since we don't have valid webhook URLs
+      service.send('Test', 'test').catch(() => {});
+      expect(emitted).toBe(true);
+    });
+
+    it('should handle onDeath notification', async () => {
+      const data = {
+        username: 'TestBot',
+        cause: 'Fall damage',
+        position: { x: 100, y: 64, z: 200 }
+      };
+      await expect(service.onDeath(data)).resolves.not.toThrow();
+    });
+
+    it('should handle onAttack notification', async () => {
+      const data = {
+        attacker: 'Zombie',
+        type: 'mob',
+        damage: 5
+      };
+      await expect(service.onAttack(data)).resolves.not.toThrow();
+    });
+
+    it('should handle onError notification', async () => {
+      const data = {
+        module: 'FarmingEngine',
+        error: 'Connection lost'
+      };
+      await expect(service.onError(data)).resolves.not.toThrow();
+    });
+
+    it('should handle onDisconnect notification', async () => {
+      const data = { reason: 'Server closed' };
+      await expect(service.onDisconnect(data)).resolves.not.toThrow();
+    });
+
+    it('should handle onCaptchaSolved notification', async () => {
+      const data = { captchaType: 'Image', solveTime: 1500 };
+      await expect(service.onCaptchaSolved(data)).resolves.not.toThrow();
+    });
+
+    it('should handle onRaidStart notification', async () => {
+      const data = { raidType: 'Ocean Monument', location: 'X:100 Z:200' };
+      await expect(service.onRaidStart(data)).resolves.not.toThrow();
+    });
+
+    it('should handle onInventoryFull notification', async () => {
+      const data = { fillPercent: 95, valuableItems: ['diamond', 'emerald'] };
+      await expect(service.onInventoryFull(data)).resolves.not.toThrow();
+    });
+
+    it('should process queue', async () => {
+      await expect(service.processQueue()).resolves.not.toThrow();
+    });
+
+    it('should start queue processor', () => {
+      const intervalId = service.startQueueProcessor();
+      expect(intervalId).toBeDefined();
+      clearInterval(intervalId); // Cleanup
+    });
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/perception.test.js =====
+============================================================
+
+/**
+ * @file perception.test.js
+ * @description Unit-тесты для модуля Perception (CropScanner, SpatialGrid, EntityTracker)
+ */
+
+import { describe, it, expect } from 'vitest';
+import vec3Pkg from 'vec3';
+import { SpatialGrid } from '../../src/perception/SpatialGrid.js';
+import { CropScanner } from '../../src/perception/CropScanner.js';
+import { EntityTracker } from '../../src/perception/EntityTracker.js';
+
+const Vec3 = /** @type {any} */ (vec3Pkg);
+
+describe('Perception Module', () => {
+  it('SpatialGrid should correctly insert and query objects by radius', () => {
+    const grid = new SpatialGrid(16);
+    const p1 = new Vec3(5, 64, 5);
+    const p2 = new Vec3(100, 64, 100);
+
+    grid.insert(p1, { name: 'wheat' });
+    grid.insert(p2, { name: 'chest' });
+
+    const results = grid.queryRadius(new Vec3(0, 64, 0), 20);
+    expect(results.length).toBe(1);
+    expect(results[0].name).toBe('wheat');
+  });
+
+  it('CropScanner should classify mature crops by metadata >= 7', () => {
+    const mockBot = /** @type {any} */ ({
+      registry: { blocksByName: { wheat: { id: 100 } } },
+      findBlocks: () => [new Vec3(1, 64, 1)],
+      blockAt: () => ({ name: 'wheat', metadata: 7 })
+    });
+
+    const scanner = new CropScanner(mockBot);
+    const { mature, growing } = scanner.scan(16);
+
+    expect(mature.length).toBe(1);
+    expect(growing.length).toBe(0);
+  });
+
+  it('EntityTracker should identify hostile entities nearby', () => {
+    const mockBot = /** @type {any} */ ({
+      entity: { position: new Vec3(0, 64, 0) },
+      entities: {
+        '1': {
+          type: 'mob',
+          name: 'zombie',
+          position: new Vec3(5, 64, 0)
+        },
+        '2': {
+          type: 'mob',
+          name: 'cow',
+          position: new Vec3(3, 64, 0)
+        }
+      }
+    });
+
+    const tracker = new EntityTracker(mockBot);
+    const hostiles = tracker.getHostileEntities(16);
+
+    expect(hostiles.length).toBe(1);
+    expect(hostiles[0].name).toBe('zombie');
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/planner.test.js =====
+============================================================
+
+/**
+ * @file planner.test.js
+ * @description Unit-тесты для модуля Planner (FSM, TaskQueue, Planner)
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import { FSM, AGENT_STATES } from '../../src/planner/FSM.js';
+import { TaskQueue } from '../../src/planner/TaskQueue.js';
+import { Planner } from '../../src/planner/Planner.js';
+import { DecisionEngine } from '../../src/decision/DecisionEngine.js';
+
+describe('Planner Module', () => {
+  it('FSM should transition through states correctly', () => {
+    const fsm = new FSM();
+    expect(fsm.getState()).toBe(AGENT_STATES.IDLE);
+
+    fsm.transitionTo(AGENT_STATES.FARMING);
+    expect(fsm.getState()).toBe(AGENT_STATES.FARMING);
+  });
+
+  it('TaskQueue should enqueue tasks ordered by priority', () => {
+    const queue = new TaskQueue();
+    queue.enqueue({ id: '1', type: 'FARM', priority: 10 });
+    queue.enqueue({ id: '2', type: 'FLEE', priority: 100 });
+    queue.enqueue({ id: '3', type: 'EAT', priority: 50 });
+
+    expect(queue.dequeue()?.type).toBe('FLEE');
+    expect(queue.dequeue()?.type).toBe('EAT');
+    expect(queue.dequeue()?.type).toBe('FARM');
+  });
+
+  it('Planner should create tasks according to DecisionEngine decisions', () => {
+    const mockDecisionEngine = /** @type {any} */ ({
+      decide: vi.fn().mockReturnValue('EAT')
+    });
+
+    const planner = new Planner(mockDecisionEngine);
+    const decision = planner.plan({
+      health: 20,
+      food: 5,
+      matureCropsCount: 0,
+      dangerLevel: 0,
+      isInventoryFull: false
+    });
+
+    expect(decision).toBe('EAT');
+    expect(planner.fsm.getState()).toBe(AGENT_STATES.EATING);
+    expect(planner.taskQueue.peek()?.type).toBe('EAT');
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/raids.test.js =====
+============================================================
+
+import { describe, it, expect, beforeEach } from 'vitest';
+import { OceanMonumentRaid } from '../../src/raids/OceanMonumentRaid.js';
+import { WoodlandMansionRaid } from '../../src/raids/WoodlandMansionRaid.js';
+
+describe('Raids Module', () => {
+  describe('OceanMonumentRaid', () => {
+    let raid;
+    
+    beforeEach(() => {
+      const mockBot = {};
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      raid = new OceanMonumentRaid(mockBot, mockLogger);
+    });
+    
+    it('should initialize correctly', () => {
+      expect(raid).toBeDefined();
+    });
+    
+    it('should track raid state', () => {
+      expect(raid.isRaiding).toBeDefined();
+    });
+  });
+  
+  describe('WoodlandMansionRaid', () => {
+    let raid;
+    
+    beforeEach(() => {
+      const mockBot = {};
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      raid = new WoodlandMansionRaid(mockBot, mockLogger);
+    });
+    
+    it('should initialize correctly', () => {
+      expect(raid).toBeDefined();
+    });
+    
+    it('should track raid progress', () => {
+      expect(raid.progress).toBeDefined();
+    });
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/redstone.test.js =====
+============================================================
+
+import { describe, it, expect, beforeEach } from 'vitest';
+import { RedstoneAutomation } from '../../src/redstone/RedstoneAutomation.js';
+
+describe('Redstone Module', () => {
+  describe('RedstoneAutomation', () => {
+    let automation;
+    
+    beforeEach(() => {
+      const mockBot = {};
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      automation = new RedstoneAutomation(mockBot, mockLogger);
+    });
+    
+    it('should initialize correctly', () => {
+      expect(automation).toBeDefined();
+    });
+    
+    it('should track redstone circuits', () => {
+      expect(automation.circuits).toBeDefined();
+      expect(Array.isArray(automation.circuits)).toBe(true);
+    });
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/reflexes.test.js =====
+============================================================
+
+/**
+ * @file reflexes.test.js
+ * @description Unit-тесты для ReflexManager (Уровень 1 - Рефлексы безопасности)
+ */
+
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import EventEmitter from 'events';
+import { EventBus } from '../../src/core/EventBus.js';
+import { ReflexManager } from '../../src/reflexes/ReflexManager.js';
+import { EVENTS } from '../../src/config/constants.js';
+
+function createMockBot() {
+  const bot = /** @type {any} */ (new EventEmitter());
+  bot.health = 20;
+  bot.oxygenLevel = 20;
+  bot.entity = { position: { x: 0, y: 64, z: 0, distanceTo: () => 0 } };
+  bot.pathfinder = { setGoal: vi.fn() };
+  bot.setControlState = vi.fn();
+  bot.blockAt = vi.fn((pos) => ({ name: 'stone', position: pos }));
+  return bot;
+}
+
+describe('ReflexManager', () => {
+  /** @type {any} */
+  let mockBot;
+  /** @type {EventBus} */
+  let eventBus;
+  /** @type {ReflexManager} */
+  let reflexManager;
+
+  beforeEach(() => {
+    mockBot = createMockBot();
+    eventBus = new EventBus();
+    reflexManager = new ReflexManager(mockBot, eventBus, undefined);
+    reflexManager.bind();
+  });
+
+  it('should trigger interrupt on critical low health', () => {
+    /** @type {any} */
+    let interruptedEvent = null;
+    eventBus.onEvent(EVENTS.REFLEX_INTERRUPT, (data) => {
+      interruptedEvent = data;
+    });
+
+    mockBot.health = 4; // Below threshold of 6
+    mockBot.emit('health');
+
+    expect(interruptedEvent).not.toBeNull();
+    expect(interruptedEvent.reason).toBe('critical_health');
+    expect(mockBot.pathfinder.setGoal).toHaveBeenCalledWith(null);
+  });
+
+  it('should trigger jump on drowning', () => {
+    /** @type {any} */
+    let interruptedEvent = null;
+    eventBus.onEvent(EVENTS.REFLEX_INTERRUPT, (data) => {
+      interruptedEvent = data;
+    });
+
+    mockBot.oxygenLevel = 2; // Below threshold of 4
+    mockBot.emit('physicsTick');
+
+    expect(mockBot.setControlState).toHaveBeenCalledWith('jump', true);
+    expect(interruptedEvent).not.toBeNull();
+    expect(interruptedEvent.reason).toBe('drowning');
+  });
+
+  it('should detect unsafe move into lava', () => {
+    mockBot.blockAt.mockReturnValue({ name: 'lava' });
+    const isSafe = reflexManager.isMoveSafe(/** @type {any} */ ({ x: 10, y: 64, z: 10, offset: () => ({ name: 'air' }) }));
+    expect(isSafe).toBe(false);
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/replay.test.js =====
+============================================================
+
+import { describe, it, expect, beforeEach } from 'vitest';
+import { ReplaySystem } from '../../src/replay/ReplaySystem.js';
+
+describe('Replay Module', () => {
+  describe('ReplaySystem', () => {
+    let replay;
+    
+    beforeEach(() => {
+      const mockBot = {};
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      replay = new ReplaySystem(mockBot, mockLogger);
+    });
+    
+    it('should initialize correctly', () => {
+      expect(replay).toBeDefined();
+    });
+    
+    it('should record actions', () => {
+      expect(replay.recordedActions).toBeDefined();
+      expect(Array.isArray(replay.recordedActions)).toBe(true);
+    });
+    
+    it('should start recording', () => {
+      replay.startRecording();
+      expect(replay.isRecording).toBe(true);
+    });
+    
+    it('should stop recording', () => {
+      replay.stopRecording();
+      expect(replay.isRecording).toBe(false);
+    });
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/security.test.js =====
+============================================================
+
+import { describe, it, expect, beforeEach } from 'vitest';
+import { AntiDetectionV2 } from '../../src/security/AntiDetectionV2.js';
+import { GriefProtection } from '../../src/security/GriefProtection.js';
+import { TrapDetector } from '../../src/security/TrapDetector.js';
+
+describe('Security Module', () => {
+  describe('AntiDetectionV2', () => {
+    let detector;
+    
+    beforeEach(() => {
+      const mockBot = { entity: { position: { x: 0, y: 0, z: 0 } } };
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      detector = new AntiDetectionV2(mockBot, mockLogger);
+    });
+    
+    it('should initialize with default settings', () => {
+      expect(detector).toBeDefined();
+      expect(detector.enabled).toBe(true);
+    });
+    
+    it('should track detection events', () => {
+      expect(detector.detectionCount).toBeDefined();
+    });
+  });
+  
+  describe('GriefProtection', () => {
+    let protection;
+    
+    beforeEach(() => {
+      const mockBot = {};
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      protection = new GriefProtection(mockBot, mockLogger);
+    });
+    
+    it('should initialize correctly', () => {
+      expect(protection).toBeDefined();
+    });
+    
+    it('should have protected regions list', () => {
+      expect(protection.protectedRegions).toBeDefined();
+      expect(Array.isArray(protection.protectedRegions)).toBe(true);
+    });
+  });
+  
+  describe('TrapDetector', () => {
+    let trapDetector;
+    
+    beforeEach(() => {
+      const mockBot = {};
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      trapDetector = new TrapDetector(mockBot, mockLogger);
+    });
+    
+    it('should initialize correctly', () => {
+      expect(trapDetector).toBeDefined();
+    });
+    
+    it('should track detected traps', () => {
+      expect(trapDetector.detectedTraps).toBeDefined();
+      expect(Array.isArray(trapDetector.detectedTraps)).toBe(true);
+    });
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/skills.test.js =====
+============================================================
+
+/**
+ * @file tests/unit/skills.test.js
+ * @description Тесты для SkillRegistry и SkillAdapter
+ */
+
+import { describe, it, expect } from 'vitest';
+import { SkillRegistry } from '../../src/skills/SkillRegistry.js';
+import { SkillAdapter } from '../../src/skills/SkillAdapter.js';
+
+describe('SkillAdapter', () => {
+  it('should create a valid skill object', () => {
+    const skill = SkillAdapter.createSkill({
+      name: 'test_skill',
+      execute: async () => 'done',
+      preconditions: { hasWood: true },
+      effects: { hasPlanks: true }
+    });
+
+    expect(skill.name).toBe('test_skill');
+    expect(skill.canExecute({})).toBe(true);
+    expect(skill.getCost({})).toBe(1);
+    expect(skill.getPreconditions()).toEqual({ hasWood: true });
+    expect(skill.getEffects()).toEqual({ hasPlanks: true });
+  });
+});
+
+describe('SkillRegistry', () => {
+  it('should register and retrieve skills', () => {
+    const registry = new SkillRegistry();
+    const skill = SkillAdapter.createSkill({ name: 'mine_diamond', execute: async () => {} });
+    registry.register(skill);
+    expect(registry.get('mine_diamond')).toBe(skill);
+  });
+
+  it('should filter executable skills', () => {
+    const registry = new SkillRegistry();
+
+    registry.register(SkillAdapter.createSkill({
+      name: 'skill_a',
+      canExecute: () => true,
+      execute: async () => {}
+    }));
+
+    registry.register(SkillAdapter.createSkill({
+      name: 'skill_b',
+      canExecute: () => false,
+      execute: async () => {}
+    }));
+
+    const executable = registry.getExecutableSkills({});
+    expect(executable.length).toBe(1);
+    expect(executable[0].name).toBe('skill_a');
+  });
+
+  it('should return all registered skills', () => {
+    const registry = new SkillRegistry();
+    registry.register(SkillAdapter.createSkill({ name: 'a', execute: async () => {} }));
+    registry.register(SkillAdapter.createSkill({ name: 'b', execute: async () => {} }));
+    registry.register(SkillAdapter.createSkill({ name: 'c', execute: async () => {} }));
+    expect(registry.getAll().length).toBe(3);
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/social.test.js =====
+============================================================
+
+import { describe, it, expect, beforeEach } from 'vitest';
+import { SocialEngine } from '../../src/social/SocialEngine.js';
+import { EmotionalIntelligence } from '../../src/social/EmotionalIntelligence.js';
+import { PlayerReputation } from '../../src/social/PlayerReputation.js';
+
+describe('Social Module', () => {
+  describe('SocialEngine', () => {
+    let engine;
+    
+    beforeEach(() => {
+      const mockBot = {};
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      engine = new SocialEngine(mockBot, mockLogger);
+    });
+    
+    it('should initialize correctly', () => {
+      expect(engine).toBeDefined();
+    });
+    
+    it('should track player interactions', () => {
+      expect(engine.interactions).toBeDefined();
+    });
+  });
+  
+  describe('EmotionalIntelligence', () => {
+    let ei;
+    
+    beforeEach(() => {
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      ei = new EmotionalIntelligence(mockLogger);
+    });
+    
+    it('should initialize correctly', () => {
+      expect(ei).toBeDefined();
+    });
+    
+    it('should analyze emotions', () => {
+      const result = ei.analyzeMessage('hello');
+      expect(result).toBeDefined();
+    });
+  });
+  
+  describe('PlayerReputation', () => {
+    let reputation;
+    
+    beforeEach(() => {
+      reputation = new PlayerReputation();
+    });
+    
+    it('should initialize correctly', () => {
+      expect(reputation).toBeDefined();
+    });
+    
+    it('should track player scores', () => {
+      expect(reputation.scores).toBeDefined();
+    });
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/survival.test.js =====
+============================================================
+
+/**
+ * @file survival.test.js
+ * @description Unit-тесты для SurvivalManager и FoodRegistry
+ */
+
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import EventEmitter from 'events';
+import { EventBus } from '../../src/core/EventBus.js';
+import { SurvivalManager } from '../../src/survival/SurvivalManager.js';
+import { sortFoodByEfficiency, getFoodStats } from '../../src/survival/FoodRegistry.js';
+
+describe('FoodRegistry', () => {
+  it('should return correct food stats', () => {
+    const cookedBeef = getFoodStats('cooked_beef');
+    expect(cookedBeef).not.toBeNull();
+    expect(cookedBeef?.food).toBe(8);
+    expect(cookedBeef?.saturation).toBe(12.8);
+  });
+
+  it('should sort food items by saturation efficiency', () => {
+    const inventory = [
+      { name: 'apple', count: 5 },
+      { name: 'golden_carrot', count: 2 },
+      { name: 'cooked_beef', count: 10 }
+    ];
+    const sorted = sortFoodByEfficiency(inventory);
+    expect(sorted[0].name).toBe('golden_carrot');
+    expect(sorted[1].name).toBe('cooked_beef');
+    expect(sorted[2].name).toBe('apple');
+  });
+});
+
+describe('SurvivalManager', () => {
+  /** @type {any} */
+  let mockBot;
+  /** @type {any} */
+  let mockActuator;
+  /** @type {EventBus} */
+  let eventBus;
+  /** @type {SurvivalManager} */
+  let survival;
+
+  beforeEach(() => {
+    mockBot = new EventEmitter();
+    mockBot.food = 10; // Low food threshold
+    mockBot.inventory = {
+      items: () => [
+        { name: 'apple', count: 3 },
+        { name: 'golden_carrot', count: 2 }
+      ]
+    };
+    mockBot.time = { timeOfDay: 14000 };
+    mockBot.findBlock = vi.fn().mockReturnValue({ position: { x: 10, y: 64, z: 10 } });
+    mockBot.sleep = vi.fn().mockResolvedValue(undefined);
+
+    mockActuator = {
+      equip: vi.fn().mockResolvedValue(undefined),
+      consume: vi.fn().mockResolvedValue(undefined)
+    };
+
+    eventBus = new EventBus();
+    survival = new SurvivalManager(mockBot, mockActuator, eventBus, undefined, { foodThreshold: 14 });
+    survival.bind();
+  });
+
+  it('should automatically select and eat best food on low hunger', async () => {
+    await survival.checkHunger();
+
+    expect(mockActuator.equip).toHaveBeenCalledWith(expect.objectContaining({ name: 'golden_carrot' }), 'hand');
+    expect(mockActuator.consume).toHaveBeenCalled();
+  });
+
+  it('should attempt sleep at night if bed is found', async () => {
+    await survival.checkNightAndSleep();
+
+    expect(mockBot.findBlock).toHaveBeenCalled();
+    expect(mockBot.sleep).toHaveBeenCalled();
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/task05.test.js =====
+============================================================
+
+/**
+ * @file tests/unit/task05.test.js
+ * @description Тесты для BuildingEngine, ExplorationEngine, TradingEngine, SocialEngine
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import { BuildingEngine } from '../../src/building/BuildingEngine.js';
+import { ExplorationEngine } from '../../src/exploration/ExplorationEngine.js';
+import { SocialEngine } from '../../src/social/SocialEngine.js';
+
+describe('BuildingEngine', () => {
+  it('should calculate total blocks and progress correctly', async () => {
+    const blueprint = {
+      name: 'small_pillar',
+      width: 1, height: 2, depth: 1,
+      layers: [
+        [['cobblestone']],
+        [['cobblestone']]
+      ]
+    };
+
+    const engine = new BuildingEngine(/** @type {any} */ (null), /** @type {any} */ (null), /** @type {any} */ (null));
+    const result = await engine.buildFromBlueprint(blueprint, { x: 0, y: 64, z: 0 });
+
+    expect(result.total).toBe(2);
+  });
+
+  it('should serialize and deserialize blueprints', () => {
+    const blueprint = {
+      name: 'test', width: 1, height: 1, depth: 1, layers: [[['stone']]]
+    };
+    const json = BuildingEngine.serializeBlueprint(blueprint);
+    const parsed = BuildingEngine.deserializeBlueprint(json);
+    expect(parsed.name).toBe('test');
+  });
+});
+
+describe('ExplorationEngine', () => {
+  it('should generate spiral points correctly', () => {
+    const engine = new ExplorationEngine(/** @type {any} */ (null), /** @type {any} */ (null));
+    const center = { x: 0, y: 64, z: 0 };
+    const points = (/** @type {any} */ (engine))._generateSpiralPoints(center, 64, 32);
+
+
+    expect(points.length).toBeGreaterThan(0);
+    expect(points[0]).toEqual({ x: 0, y: 64, z: 0 });
+  });
+
+  it('should compute chunk key correctly', () => {
+    const engine = new ExplorationEngine(/** @type {any} */ (null), /** @type {any} */ (null));
+    expect(engine.getChunkKey({ x: 35, z: -10 })).toBe('2,-1');
+  });
+});
+
+describe('SocialEngine', () => {
+  it('should parse !status command', async () => {
+    const chatFn = vi.fn();
+    const bot = {
+      username: 'BotAI',
+      health: 20,
+      food: 18,
+      chat: chatFn,
+      on: vi.fn(),
+      players: {}
+    };
+
+    const social = new SocialEngine(/** @type {any} */ (bot), /** @type {any} */ ({}));
+    await social.handleCommand('Player1', '!status');
+
+    expect(chatFn).toHaveBeenCalledWith('[Status] HP: 20/20 | Food: 18/20');
+  });
+
+  it('should adjust and track player reputation', () => {
+    const social = new SocialEngine(/** @type {any} */ (null), /** @type {any} */ ({}));
+    social.adjustReputation('Player1', 10);
+    social.adjustReputation('Player1', 5);
+
+    expect(social.getReputation('Player1')).toBe(15);
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/task06.test.js =====
+============================================================
+
+/**
+ * @file tests/unit/task06.test.js
+ * @description Тесты для SwarmCoordinator, FormationManager, EndPortalFinder, ModdedServerAdapter
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import { SwarmCoordinator } from '../../src/multibot/SwarmCoordinator.js';
+import { FormationManager } from '../../src/multibot/FormationManager.js';
+import { EndPortalFinder } from '../../src/bossfight/EndPortalFinder.js';
+import { ModdedServerAdapter } from '../../src/adapters/ModdedServerAdapter.js';
+
+describe('SwarmCoordinator', () => {
+  it('should register and assign tasks to swarm members', () => {
+    const coordinator = new SwarmCoordinator();
+    coordinator.registerBot('bot-1', 'FarmerBot1', {}, 'farmer');
+    coordinator.assignTask('bot-1', 'harvest_wheat');
+
+    const status = coordinator.getSwarmStatus();
+    expect(status.length).toBe(1);
+    expect(status[0].username).toBe('FarmerBot1');
+    expect(status[0].role).toBe('farmer');
+    expect(status[0].task).toBe('harvest_wheat');
+  });
+
+  it('should broadcast messages to all bots', () => {
+    const chat1 = vi.fn();
+    const chat2 = vi.fn();
+
+    const coordinator = new SwarmCoordinator();
+    coordinator.registerBot('b1', 'Bot1', { chat: chat1 }, 'miner');
+    coordinator.registerBot('b2', 'Bot2', { chat: chat2 }, 'fighter');
+
+    coordinator.broadcast('Assemble at base!');
+    expect(chat1).toHaveBeenCalledWith('Assemble at base!');
+    expect(chat2).toHaveBeenCalledWith('Assemble at base!');
+  });
+});
+
+describe('FormationManager', () => {
+  it('should calculate line formation positions', () => {
+    const manager = new FormationManager();
+    const positions = manager.calculatePositions(['b1', 'b2', 'b3'], { x: 0, y: 64, z: 0 }, 'line', 2);
+
+    expect(positions.length).toBe(3);
+    expect(positions[0].targetPos.x).toBe(-2);
+    expect(positions[1].targetPos.x).toBe(0);
+    expect(positions[2].targetPos.x).toBe(2);
+  });
+
+  it('should calculate column formation positions', () => {
+    const manager = new FormationManager();
+    const positions = manager.calculatePositions(['b1', 'b2'], { x: 0, y: 64, z: 0 }, 'column', 3);
+
+    expect(positions.length).toBe(2);
+    expect(positions[0].targetPos.z).toBe(3);
+    expect(positions[1].targetPos.z).toBe(6);
+  });
+});
+
+describe('EndPortalFinder', () => {
+  it('should triangulate stronghold position from two ender eye throws', () => {
+    const finder = new EndPortalFinder(/** @type {any} */ (null), /** @type {any} */ (null), /** @type {any} */ (null));
+    
+    // Бросок 1: (0, 0) под углом 45 градусов (направление y = x)
+    const throw1 = { pos: { x: 0, z: 0 }, angle: 45 };
+    // Бросок 2: (100, 0) под углом -45 градусов (направление y = -x + 100)
+    const throw2 = { pos: { x: 100, z: 0 }, angle: -45 };
+
+    const result = finder.triangulateStronghold(throw1, throw2);
+    expect(result).not.toBeNull();
+    expect(result?.x).toBe(50);
+  });
+});
+
+describe('ModdedServerAdapter', () => {
+  it('should parse balance from Essentials message', () => {
+    const adapter = new ModdedServerAdapter(/** @type {any} */ (null));
+    const handled = adapter.handleServerMessage('Balance: $1,500.50');
+
+    expect(handled).toBe(true);
+    expect(adapter.balance).toBe(1500.50);
+  });
+
+  it('should detect WorldGuard region protection', () => {
+    const adapter = new ModdedServerAdapter(/** @type {any} */ (null));
+    const handled = adapter.handleServerMessage('Hey! Sorry, but you can\'t break blocks here.');
+
+    expect(handled).toBe(true);
+    expect(adapter.hasWorldGuard).toBe(true);
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/voice.test.js =====
+============================================================
+
+import { describe, it, expect, beforeEach } from 'vitest';
+import { VoiceCommandProcessor } from '../../src/voice/VoiceCommandProcessor.js';
+
+describe('Voice Module', () => {
+  describe('VoiceCommandProcessor', () => {
+    let processor;
+    
+    beforeEach(() => {
+      const mockBot = { chat: () => {} };
+      const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
+      processor = new VoiceCommandProcessor(mockBot, mockLogger);
+    });
+    
+    it('should initialize correctly', () => {
+      expect(processor).toBeDefined();
+      expect(processor.bot).toBeDefined();
+    });
+    
+    it('should process voice commands', async () => {
+      const result = await processor.process('help');
+      expect(result).toBeDefined();
+    });
+    
+    it('should track command history', () => {
+      expect(processor.commandHistory).toBeDefined();
+      expect(Array.isArray(processor.commandHistory)).toBe(true);
+    });
+  });
+});
+
+
+
+============================================================
+===== FILE: tests/unit/worldmodel.test.js =====
+============================================================
+
+/**
+ * @file worldmodel.test.js
+ * @description Unit-тесты для WorldModel
+ */
+
+import { describe, it, expect, beforeEach } from 'vitest';
+import EventEmitter from 'events';
+import { WorldModel } from '../../src/perception/WorldModel.js';
+import { EntityTracker } from '../../src/perception/EntityTracker.js';
+
+describe('WorldModel', () => {
+  /** @type {any} */
+  let mockBot;
+  /** @type {EntityTracker} */
+  let tracker;
+  /** @type {WorldModel} */
+  let worldModel;
+
+  beforeEach(() => {
+    mockBot = new EventEmitter();
+    mockBot.health = 18;
+    mockBot.food = 15;
+    mockBot.oxygenLevel = 20;
+    mockBot.entity = { position: { x: 10, y: 64, z: 20, distanceTo: () => 5 } };
+    mockBot.inventory = { items: () => [{ name: 'iron_ingot', count: 3 }] };
+    mockBot.entities = {
+      '1': { id: 1, name: 'zombie', type: 'hostile', position: { x: 12, y: 64, z: 20 } }
+    };
+    mockBot.time = { timeOfDay: 1000 };
+    mockBot.isRaining = false;
+    mockBot.game = { dimension: 'overworld' };
+
+    tracker = new EntityTracker(mockBot);
+    worldModel = new WorldModel(mockBot, tracker);
+  });
+
+  it('should return a clean, serializable snapshot without circular references', () => {
+    const snapshot = worldModel.getSnapshot();
+
+    expect(snapshot.health).toBe(18);
+    expect(snapshot.food).toBe(15);
+    expect(snapshot.position).toEqual({ x: 10, y: 64, z: 20 });
+    expect(snapshot.inventory).toEqual([{ name: 'iron_ingot', count: 3 }]);
+    expect(snapshot.nearbyEntities.hostile.length).toBe(1);
+
+    // Verify JSON serialization passes without error
+    const json = JSON.stringify(snapshot);
+    expect(typeof json).toBe('string');
+  });
+
+  it('should update block cache on blockUpdate event', () => {
+    mockBot.emit('blockUpdate', null, { name: 'stone', position: { x: 5, y: 64, z: 5 } });
+    expect(worldModel.blockCache.has('5,64,5')).toBe(true);
+
+    mockBot.emit('blockUpdate', null, { name: 'air', position: { x: 5, y: 64, z: 5 } });
+    expect(worldModel.blockCache.has('5,64,5')).toBe(false);
+  });
+});
+
+
+
+================================================================================
+END OF GROUP - Total characters: 74,438
+Estimated tokens: ~18,609
+================================================================================

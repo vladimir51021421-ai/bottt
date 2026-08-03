@@ -1,0 +1,4951 @@
+================================================================================
+DIGITAL FARMER PROJECT - GROUP
+Generated: 2026-08-03T16:57:33.876193
+Files in this group: 34
+================================================================================
+
+📁 FILE TREE:
+----------------------------------------
+  src/farming/ShulkerFarm.js
+  src/gathering/HusbandryEngine.js
+  src/gathering/LumberjackEngine.js
+  src/gathering/MiningEngine.js
+  src/gathering/OreRegistry.js
+  src/index.js
+  src/inventory/ArmorManager.js
+  src/inventory/AutoEquip.js
+  src/inventory/InventoryManager.js
+  src/inventory/ToolManager.js
+  src/llm/LMStudioClient.js
+  src/llm/MultiAgentLLM.js
+  src/llm/NaturalCommandProcessor.js
+  src/llm/UniversalLLMClient.js
+  src/logger/Logger.js
+  src/memory/MemoryManager.js
+  src/memory/MemoryRAG.js
+  src/memory/MemoryStorage.js
+  src/memory/SQLiteMemoryStorage.js
+  src/navigation/ElytraFlight.js
+  src/navigation/NavigationGuard.js
+  src/navigation/PathfinderAdapter.js
+  src/navigation/StuckDetector.js
+  src/perception/ChestIndexer.js
+  src/perception/CropScanner.js
+  src/perception/EntityTracker.js
+  src/perception/PerceptionManager.js
+  src/perception/SpatialGrid.js
+  src/perception/WorldModel.js
+  src/reflexes/ReflexManager.js
+  start.bat
+  start.sh
+  tsconfig.json
+  vitest.config.js
+
+================================================================================
+📄 FILE CONTENTS:
+================================================================================
+
+
+============================================================
+===== FILE: src/farming/ShulkerFarm.js =====
+============================================================
+
+/**
+ * @file ShulkerFarm.js
+ * @description Автоматическая ферма шалкеров в Энде
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+export class ShulkerFarm {
+  /**
+   * @param {Bot} bot
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {number} [options.maxShulkers]
+   * @param {number} [options.searchRadius]
+   */
+  constructor(bot, logger = undefined, eventBus = undefined, options = {}) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.maxShulkers = options.maxShulkers || 20;
+    this.searchRadius = options.searchRadius || 64;
+
+    this._isActive = false;
+    this._shulkersKilled = 0;
+    this._shellsCollected = 0;
+    this._endCityLocation = null;
+  }
+
+  /**
+   * Проверка, в Энде ли мы
+   * @returns {boolean}
+   */
+  isInEnd() {
+    const dimension = this.bot.game?.dimension;
+    return dimension === 'the_end' || dimension === 'minecraft:the_end';
+  }
+
+  /**
+   * Поиск Энд-города
+   * @returns {Promise<Object|null>}
+   */
+  async findEndCity() {
+    if (!this.isInEnd()) return null;
+
+    const pos = this.bot.entity?.position;
+    if (!pos) return null;
+
+    // Ищем характерные блоки Энд-города
+    const cityBlocks = ['purpur_block', 'purpur_pillar', 'end_stone_bricks', 'purpur_stairs'];
+
+    for (let dx = -128; dx <= 128; dx += 16) {
+      for (let dz = -128; dz <= 128; dz += 16) {
+        for (let dy = 40; dy <= 80; dy += 8) {
+          const block = this.bot.blockAt(pos.offset(dx, dy - pos.y, dz));
+          if (block && cityBlocks.includes(block.name)) {
+            this._endCityLocation = { x: pos.x + dx, y: dy, z: pos.z + dz };
+            this.logger?.info(`[ShulkerFarm] End City found at ${this._endCityLocation.x}, ${this._endCityLocation.z}`);
+            this.eventBus?.emitEvent('shulkerfarm:city_found', this._endCityLocation);
+            return this._endCityLocation;
+          }
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Запуск фермы шалкеров
+   * @returns {Promise<Object>}
+   */
+  async startFarming() {
+    if (this._isActive) {
+      return { status: 'already_active' };
+    }
+
+    if (!this.isInEnd()) {
+      return { status: 'wrong_dimension' };
+    }
+
+    this._isActive = true;
+    this._shulkersKilled = 0;
+    this._shellsCollected = 0;
+
+    this.logger?.info('[ShulkerFarm] Starting shulker farming...');
+    this.eventBus?.emitEvent('shulkerfarm:started', {});
+
+    try {
+      // Ищем Энд-город если не знаем где
+      if (!this._endCityLocation) {
+        const found = await this.findEndCity();
+        if (!found) {
+          return { status: 'city_not_found' };
+        }
+      }
+
+      // Фармим шалкеров
+      while (this._shulkersKilled < this.maxShulkers && this._isActive) {
+        const shulker = this._findNearestShulker();
+        
+        if (!shulker) {
+          // Ищем в другой части города
+          await this._exploreCity();
+          continue;
+        }
+
+        // Проверка здоровья
+        if (this.bot.health < 10) {
+          await this._retreat();
+          continue;
+        }
+
+        try {
+          await this._killShulker(shulker);
+        } catch (err) {
+          this.logger?.debug('[ShulkerFarm] Kill failed', { error: err.message });
+        }
+
+        await this._delay(500);
+      }
+
+      this.logger?.info(`[ShulkerFarm] Farming completed: ${this._shulkersKilled} shulkers, ${this._shellsCollected} shells`);
+      this.eventBus?.emitEvent('shulkerfarm:completed', {
+        shulkersKilled: this._shulkersKilled,
+        shellsCollected: this._shellsCollected
+      });
+
+      return {
+        status: 'completed',
+        shulkersKilled: this._shulkersKilled,
+        shellsCollected: this._shellsCollected
+      };
+
+    } catch (err) {
+      this.logger?.error('[ShulkerFarm] Farming failed', { error: err.message });
+      return { status: 'error', error: err.message };
+    } finally {
+      this._isActive = false;
+    }
+  }
+
+  /**
+   * Поиск ближайшего шалкера
+   * @returns {Object|null}
+   * @private
+   */
+  _findNearestShulker() {
+    const pos = this.bot.entity?.position;
+    if (!pos) return null;
+
+    let nearest = null;
+    let minDist = this.searchRadius;
+
+    for (const entity of Object.values(this.bot.entities)) {
+      if (entity.name !== 'shulker') continue;
+      
+      const dist = entity.position?.distanceTo(pos);
+      if (dist && dist < minDist) {
+        minDist = dist;
+        nearest = entity;
+      }
+    }
+
+    return nearest;
+  }
+
+  /**
+   * Убийство шалкера
+   * @param {Object} shulker
+   * @private
+   */
+  async _killShulker(shulker) {
+    // Подходим к шалкеру
+    await this._navigateTo(shulker.position, 4);
+
+    // Экипируем меч
+    const sword = this._findBestSword();
+    if (sword) {
+      await this.bot.equip(sword, 'hand');
+    }
+
+    // Атакуем
+    // Шалкеры телепортируются при уроне, поэтому атакуем быстро
+    for (let i = 0; i < 10; i++) {
+      if (!shulker.isValid) break;
+      
+      await this.bot.attack(shulker);
+      await this._delay(200);
+
+      // Шалкер мог телепортироваться — ищем заново
+      if (!shulker.isValid) {
+        const newShulker = this._findNearestShulker();
+        if (newShulker) {
+          shulker = newShulker;
+          await this._navigateTo(shulker.position, 4);
+        }
+      }
+    }
+
+    this._shulkersKilled++;
+    this.eventBus?.emitEvent('shulkerfarm:shulker_killed', { count: this._shulkersKilled });
+
+    // Собираем дроп
+    await this._collectDrops(shulker.position);
+  }
+
+  /**
+   * Сбор дропа
+   * @param {Object} position
+   * @private
+   */
+  async _collectDrops(position) {
+    // Ждём падения предметов
+    await this._delay(500);
+
+    // Ищем предметы рядом
+    for (const entity of Object.values(this.bot.entities)) {
+      if (entity.name !== 'item') continue;
+      
+      const dist = entity.position?.distanceTo(position);
+      if (dist && dist < 5) {
+        // Проверяем, шалкеровый панцирь ли это
+        const item = entity.item;
+        if (item?.name === 'shulker_shell') {
+          this._shellsCollected++;
+          this.eventBus?.emitEvent('shulkerfarm:shell_collected', { count: this._shellsCollected });
+        }
+
+        // Подбираем
+        try {
+          await this._navigateTo(entity.position, 1);
+        } catch { /* ignore */ }
+      }
+    }
+  }
+
+  /**
+   * Исследование города
+   * @private
+   */
+  async _exploreCity() {
+    if (!this._endCityLocation) return;
+
+    // Случайное смещение для исследования
+    const offset = {
+      x: this._endCityLocation.x + (Math.random() - 0.5) * 40,
+      y: this._endCityLocation.y + Math.floor(Math.random() * 20),
+      z: this._endCityLocation.z + (Math.random() - 0.5) * 40
+    };
+
+    await this._navigateTo(offset, 5);
+  }
+
+  /**
+   * Отступление
+   * @private
+   */
+  async _retreat() {
+    this.logger?.warn('[ShulkerFarm] Low health, retreating...');
+    
+    const pos = this.bot.entity?.position;
+    if (pos) {
+      // Уходим от города
+      const escapePos = pos.offset(
+        pos.x > this._endCityLocation?.x ? 30 : -30,
+        0,
+        pos.z > this._endCityLocation?.z ? 30 : -30
+      );
+      await this._navigateTo(escapePos, 5);
+    }
+  }
+
+  /**
+   * Поиск лучшего меча
+   * @returns {Object|null}
+   * @private
+   */
+  _findBestSword() {
+    const swords = ['netherite_sword', 'diamond_sword', 'iron_sword', 'stone_sword'];
+    for (const name of swords) {
+      const sword = this.bot.inventory.items().find(i => i.name === name);
+      if (sword) return sword;
+    }
+    return null;
+  }
+
+  /**
+   * Навигация
+   * @param {Object} target
+   * @param {number} range
+   * @private
+   */
+  async _navigateTo(target, range = 2) {
+    try {
+      const pathfinderPkg = await import('mineflayer-pathfinder');
+      const { goals } = pathfinderPkg.default || pathfinderPkg;
+      
+      const goal = new goals.GoalNear(target.x, target.y, target.z, range);
+      await this.bot.pathfinder.goto(goal);
+    } catch (err) {
+      this.logger?.debug('[ShulkerFarm] Navigation failed', { error: err.message });
+    }
+  }
+
+  /**
+   * @param {number} ms
+   * @private
+   */
+  _delay(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  /**
+   * Остановка фермы
+   */
+  stop() {
+    this._isActive = false;
+  }
+
+  /**
+   * Статус
+   * @returns {Object}
+   */
+  getStatus() {
+    return {
+      active: this._isActive,
+      shulkersKilled: this._shulkersKilled,
+      shellsCollected: this._shellsCollected,
+      cityFound: !!this._endCityLocation
+    };
+  }
+}
+
+
+============================================================
+===== FILE: src/gathering/HusbandryEngine.js =====
+============================================================
+
+/**
+ * @file HusbandryEngine.js
+ * @description Движок животноводства (разведение, стрижка, доение, сбор яиц, рыбалка)
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../actions/ActuatorManager.js').ActuatorManager} ActuatorManager
+ * @typedef {import('../navigation/PathfinderAdapter.js').PathfinderAdapter} PathfinderAdapter
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class HusbandryEngine {
+  /**
+   * @param {Bot} bot 
+   * @param {ActuatorManager} actuator 
+   * @param {PathfinderAdapter} navigation 
+   * @param {Logger} [logger] 
+   */
+  constructor(bot, actuator, navigation, logger = undefined) {
+    this.bot = bot;
+    this.actuator = actuator;
+    this.navigation = navigation;
+    this.logger = logger;
+  }
+
+  /**
+   * Разведение пары животных
+   * @param {string} animalType 
+   * @param {string} foodName 
+   */
+  async breedAnimals(animalType, foodName) {
+    if (!this.bot) return;
+
+    const animals = Object.values(this.bot.entities).filter(e => {
+      if (!e || !e.position) return false;
+      return e.name === animalType && this.bot.entity.position.distanceTo(e.position) <= 16;
+    });
+
+    if (animals.length < 2) return;
+
+    const foodItem = this.bot.inventory.items().find(i => i.name === foodName);
+    if (!foodItem) return;
+
+    await this.actuator.equip(foodItem, 'hand');
+
+    for (let i = 0; i < 2; i++) {
+      await this.navigation.goTo(animals[i].position);
+      await this.bot.activateEntity(animals[i]);
+    }
+  }
+
+  /**
+   * Стрижка овцы
+   * @param {import('prismarine-entity').Entity} sheep 
+   */
+  async shearSheep(sheep) {
+    if (!this.bot || !sheep) return;
+    const shears = this.bot.inventory.items().find(i => i.name === 'shears');
+    if (!shears) return;
+
+    await this.navigation.goTo(sheep.position);
+    await this.actuator.equip(shears, 'hand');
+    await this.bot.activateEntity(sheep);
+  }
+
+  /**
+   * Рыбалка
+   */
+  async fish() {
+    if (!this.bot) return;
+    const rod = this.bot.inventory.items().find(i => i.name === 'fishing_rod');
+    if (!rod) return;
+
+    await this.actuator.equip(rod, 'hand');
+    await this.bot.activateItem();
+  }
+}
+
+
+
+============================================================
+===== FILE: src/gathering/LumberjackEngine.js =====
+============================================================
+
+/**
+ * @file LumberjackEngine.js
+ * @description Движок лесозаготовки (flood fill детекция кроны/ствола, вырубка, авто-посадка саженцев)
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../actions/ActuatorManager.js').ActuatorManager} ActuatorManager
+ * @typedef {import('../navigation/PathfinderAdapter.js').PathfinderAdapter} PathfinderAdapter
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class LumberjackEngine {
+  /**
+   * @param {Bot} bot 
+   * @param {ActuatorManager} actuator 
+   * @param {PathfinderAdapter} navigation 
+   * @param {Logger} [logger] 
+   */
+  constructor(bot, actuator, navigation, logger = undefined) {
+    this.bot = bot;
+    this.actuator = actuator;
+    this.navigation = navigation;
+    this.logger = logger;
+  }
+
+  /**
+   * Поиск всех связанных бревен дерева от начального блока (Flood Fill BFS)
+   * @param {import('prismarine-block').Block} startLog 
+   * @returns {Array<import('prismarine-block').Block>}
+   */
+  findTree(startLog) {
+    if (!this.bot || !startLog || !startLog.name.includes('_log')) return [];
+
+    const queue = [startLog];
+    const visited = new Set();
+    const result = [];
+    visited.add(`${startLog.position.x},${startLog.position.y},${startLog.position.z}`);
+
+    while (queue.length > 0) {
+      const current = queue.shift();
+      if (!current) break;
+      result.push(current);
+
+      // Проверка 26 соседних блоков (3D)
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dz = -1; dz <= 1; dz++) {
+            if (dx === 0 && dy === 0 && dz === 0) continue;
+            const neighborPos = current.position.offset(dx, dy, dz);
+            const key = `${neighborPos.x},${neighborPos.y},${neighborPos.z}`;
+
+            if (!visited.has(key)) {
+              visited.add(key);
+              const neighbor = this.bot.blockAt(neighborPos);
+              if (neighbor && neighbor.name && (neighbor.name.includes('_log') || neighbor.name.includes('_wood'))) {
+                queue.push(neighbor);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Сортировка бревен снизу вверх (чтобы срубать снизу вверх или сверху вниз)
+    return result.sort((a, b) => a.position.y - b.position.y);
+  }
+
+  /**
+   * Полная вырубка дерева
+   * @param {import('prismarine-block').Block} startLog 
+   */
+  async chopTree(startLog) {
+    const logs = this.findTree(startLog);
+    if (logs.length === 0) return;
+
+    if (this.logger) {
+      this.logger.info(`Chopping tree of ${logs.length} logs...`);
+    }
+
+    const groundPos = logs[0].position.clone();
+
+    for (const log of logs) {
+      if (!this.bot.blockAt(log.position) || this.bot.blockAt(log.position)?.name === 'air') continue;
+      await this.navigation.goTo(log.position);
+      await this.actuator.dig(log);
+    }
+
+    // Посадка саженца на месте вырубленного ствола
+    await this.replantSapling(groundPos);
+  }
+
+  /**
+   * Посадка саженца
+   * @param {import('vec3').Vec3} position 
+   */
+  async replantSapling(position) {
+    if (!this.bot) return;
+    const saplingItem = this.bot.inventory.items().find(i => i.name.includes('_sapling'));
+    if (!saplingItem) return;
+
+    const dirtBelow = this.bot.blockAt(position.offset(0, -1, 0));
+    if (dirtBelow && (dirtBelow.name === 'dirt' || dirtBelow.name === 'grass_block')) {
+      await this.actuator.equip(saplingItem, 'hand');
+      await this.actuator.placeBlock(dirtBelow, /** @type {any} */ ({ x: 0, y: 1, z: 0 }));
+      if (this.logger) {
+        this.logger.info(`Replanted sapling ${saplingItem.name} at ${position}`);
+      }
+    }
+  }
+}
+
+
+
+============================================================
+===== FILE: src/gathering/MiningEngine.js =====
+============================================================
+
+/**
+ * @file MiningEngine.js
+ * @description Движок подземной добычи руды (vein mining, safe digging, факелы)
+ */
+
+import { THRESHOLDS } from '../config/constants.js';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../actions/ActuatorManager.js').ActuatorManager} ActuatorManager
+ * @typedef {import('../navigation/PathfinderAdapter.js').PathfinderAdapter} PathfinderAdapter
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class MiningEngine {
+  /**
+   * @param {Bot} bot 
+   * @param {ActuatorManager} actuator 
+   * @param {PathfinderAdapter} navigation 
+   * @param {Logger} [logger] 
+   */
+  constructor(bot, actuator, navigation, logger = undefined) {
+    this.bot = bot;
+    this.actuator = actuator;
+    this.navigation = navigation;
+    this.logger = logger;
+  }
+
+  /**
+   * Проверка безопасности копки блока
+   * @param {import('vec3').Vec3} pos 
+   * @returns {boolean}
+   */
+  isSafeToDig(pos) {
+    if (!this.bot) return true;
+
+    // Проверка блока сверху на сыпучий гравий/песок/лаву
+    const above = this.bot.blockAt(pos.offset(0, 1, 0));
+    if (above && (above.name === 'lava' || above.name === 'flowing_lava' || above.name === 'water' || above.name === 'gravel' || above.name === 'sand')) {
+      return false;
+    }
+
+    // Проверка блока снизу на лаву или пропасть
+    const below = this.bot.blockAt(pos.offset(0, -1, 0));
+    if (below && (below.name === 'lava' || below.name === 'flowing_lava')) {
+      return false;
+    }
+
+    return true;
+  }
+
+  /**
+   * Докопка всей жилы руды (Vein Mining Flood Fill BFS)
+   * @param {import('prismarine-block').Block} startOre 
+   */
+  async digVein(startOre) {
+    if (!this.bot || !startOre) return;
+
+    const oreName = startOre.name;
+    const queue = [startOre];
+    const visited = new Set();
+    visited.add(`${startOre.position.x},${startOre.position.y},${startOre.position.z}`);
+
+    if (this.logger) {
+      this.logger.info(`Starting vein mining for ${oreName} at ${startOre.position}`);
+    }
+
+    while (queue.length > 0) {
+      const current = queue.shift();
+      if (!current) break;
+
+      if (!this.isSafeToDig(current.position)) {
+        if (this.logger) {
+          this.logger.warn(`Unsafe block detected at ${current.position}, skipping dig.`);
+        }
+        continue;
+      }
+
+      await this.navigation.goTo(current.position);
+      await this.actuator.dig(current);
+      await this.placeTorchIfDark(current.position);
+
+      // Проверка 6 смежных блоков
+      const offsets = [
+        { x: 1, y: 0, z: 0 }, { x: -1, y: 0, z: 0 },
+        { x: 0, y: 1, z: 0 }, { x: 0, y: -1, z: 0 },
+        { x: 0, y: 0, z: 1 }, { x: 0, y: 0, z: -1 }
+      ];
+
+      for (const off of offsets) {
+        const neighborPos = current.position.offset(off.x, off.y, off.z);
+        const key = `${neighborPos.x},${neighborPos.y},${neighborPos.z}`;
+
+        if (!visited.has(key)) {
+          visited.add(key);
+          const neighbor = this.bot.blockAt(neighborPos);
+          if (neighbor && neighbor.name === oreName) {
+            queue.push(neighbor);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Установка факела в темноте
+   * @param {import('vec3').Vec3} pos 
+   */
+  async placeTorchIfDark(pos) {
+    if (!this.bot) return;
+    const block = this.bot.blockAt(pos);
+    if (!block || (block.light !== undefined && block.light > 7)) return;
+
+    const torch = this.bot.inventory.items().find(i => i.name === 'torch');
+    if (!torch) return;
+
+    const solidBelow = this.bot.blockAt(pos.offset(0, -1, 0));
+    if (solidBelow && solidBelow.name !== 'air' && solidBelow.name !== 'lava') {
+      await this.actuator.equip(torch, 'hand');
+      await this.actuator.placeBlock(solidBelow, /** @type {any} */ ({ x: 0, y: 1, z: 0 }));
+    }
+  }
+}
+
+
+
+============================================================
+===== FILE: src/gathering/OreRegistry.js =====
+============================================================
+
+/**
+ * @file OreRegistry.js
+ * @description Оптимальные Y-высоты для добычи различных видов руды в Minecraft 1.18+
+ */
+
+export const ORE_REGISTRY = Object.freeze({
+  diamond_ore: { optimalY: -58, minY: -64, maxY: 16, priority: 100 },
+  deepslate_diamond_ore: { optimalY: -58, minY: -64, maxY: 16, priority: 100 },
+  ancient_debris: { optimalY: 15, minY: 8, maxY: 22, priority: 120, dimension: 'nether' },
+  iron_ore: { optimalY: 16, minY: -64, maxY: 320, priority: 80 },
+  deepslate_iron_ore: { optimalY: 16, minY: -64, maxY: 72, priority: 80 },
+  gold_ore: { optimalY: -16, minY: -64, maxY: 32, priority: 75 },
+  deepslate_gold_ore: { optimalY: -16, minY: -64, maxY: 32, priority: 75 },
+  coal_ore: { optimalY: 96, minY: 0, maxY: 256, priority: 60 },
+  deepslate_coal_ore: { optimalY: 0, minY: -64, maxY: 0, priority: 60 },
+  redstone_ore: { optimalY: -58, minY: -64, maxY: 16, priority: 70 },
+  deepslate_redstone_ore: { optimalY: -58, minY: -64, maxY: 16, priority: 70 },
+  lapis_ore: { optimalY: 0, minY: -64, maxY: 64, priority: 65 },
+  deepslate_lapis_ore: { optimalY: 0, minY: -64, maxY: 64, priority: 65 }
+});
+
+/**
+ * Определение оптимальной высоты для ресурса
+ * @param {string} oreType 
+ */
+export function getOptimalY(oreType) {
+  const registry = /** @type {Record<string, any>} */ (ORE_REGISTRY);
+  const stats = registry[oreType] || registry[`${oreType}_ore`];
+  return stats ? stats.optimalY : 16;
+}
+
+
+
+
+============================================================
+===== FILE: src/index.js =====
+============================================================
+
+/**
+ * @file index.js
+ * @description Точка входа в приложение Digital Farmer v3.0
+ */
+
+import { Bootstrap } from './core/Bootstrap.js';
+
+Bootstrap.start().catch((err) => {
+  console.error('[Fatal Startup Error]', err);
+  process.exit(1);
+});
+
+
+
+
+============================================================
+===== FILE: src/inventory/ArmorManager.js =====
+============================================================
+
+/**
+ * @file ArmorManager.js
+ * @description Автоматическая экипировка лучшей доступной брони
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+const ARMOR_TIERS = /** @type {Record<string, number>} */ ({
+  leather: 1, golden: 2, chainmail: 3, iron: 4, diamond: 5, netherite: 6
+});
+
+const ARMOR_SLOTS = /** @type {Record<string, string>} */ ({
+  helmet: 'head', chestplate: 'torso', leggings: 'legs', boots: 'feet'
+});
+
+export class ArmorManager {
+  /**
+   * @param {Bot} bot 
+   * @param {Logger} [logger] 
+   */
+  constructor(bot, logger = undefined) {
+    this.bot = bot;
+    this.logger = logger;
+  }
+
+  /**
+   * Получить тир брони по имени предмета
+   * @param {string} itemName 
+   * @returns {number}
+   */
+  getArmorTier(itemName) {
+    for (const [material, tier] of Object.entries(ARMOR_TIERS)) {
+      if (itemName.startsWith(material + '_')) return tier;
+    }
+    return 0;
+  }
+
+  /**
+   * Получить тип слота по имени предмета
+   * @param {string} itemName 
+   * @returns {string|null}
+   */
+  getSlotType(itemName) {
+    for (const type of Object.keys(ARMOR_SLOTS)) {
+      if (itemName.endsWith('_' + type)) return type;
+    }
+    if (itemName === 'turtle_helmet') return 'helmet';
+    if (itemName === 'elytra') return 'chestplate';
+    return null;
+  }
+
+  /**
+   * Проверяет, есть ли в инвентаре броня лучше уже надетой хотя бы в одном
+   * слоте. Используется GOAP-навыком equip_best_armor, чтобы не считать
+   * "успехом" ситуацию, когда экипировать реально нечего (нет брони вообще).
+   * @returns {boolean}
+   */
+  hasBetterArmorAvailable() {
+    if (!this.bot) return false;
+    const items = this.bot.inventory.items();
+
+    for (const slotType of Object.keys(ARMOR_SLOTS)) {
+      const currentArmor = this._getEquippedArmor(slotType);
+      const currentTier = currentArmor ? this.getArmorTier(currentArmor.name) : 0;
+
+      const hasBetter = items.some(
+        (i) => this.getSlotType(i.name) === slotType && this.getArmorTier(i.name) > currentTier
+      );
+      if (hasBetter) return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Автоматическая экипировка лучшей брони из инвентаря
+   */
+  async equipBestArmor() {
+    if (!this.bot) return;
+
+    const items = this.bot.inventory.items();
+
+    for (const [slotType, destination] of Object.entries(ARMOR_SLOTS)) {
+      const currentArmor = this._getEquippedArmor(slotType);
+      const currentTier = currentArmor ? this.getArmorTier(currentArmor.name) : 0;
+
+      const candidates = items.filter(i => {
+        const st = this.getSlotType(i.name);
+        return st === slotType && this.getArmorTier(i.name) > currentTier;
+      }).sort((a, b) => this.getArmorTier(b.name) - this.getArmorTier(a.name));
+
+      if (candidates.length > 0) {
+        const best = candidates[0];
+        try {
+          await this.bot.equip(best, /** @type {any} */ (destination));
+          if (this.logger) {
+            this.logger.info(`ArmorManager: Equipped ${best.name} → ${destination}`);
+          }
+        } catch (err) {
+          if (this.logger) {
+            this.logger.warn(`ArmorManager: Failed to equip ${best.name}`);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Получить экипированную броню в слоте
+   * @private
+   * @param {string} slotType 
+   */
+  _getEquippedArmor(slotType) {
+    if (!this.bot) return null;
+    const slotMap = /** @type {Record<string, number>} */ ({
+      helmet: 5, chestplate: 6, leggings: 7, boots: 8
+    });
+    const slot = slotMap[slotType];
+    if (slot === undefined) return null;
+    return this.bot.inventory.slots[slot] || null;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/inventory/AutoEquip.js =====
+============================================================
+
+/**
+ * @file AutoEquip.js
+ * @description Автоматическая экипировка инструментов и брони
+ */
+
+/** @typedef {import('mineflayer').Bot} Bot */
+
+export class AutoEquip {
+  /**
+   * @param {Bot} bot
+   * @param {import('./InventoryManager.js').InventoryManager} inventoryManager
+   * @param {import('./ArmorManager.js').ArmorManager} armorManager
+   * @param {any} [eventBus]
+   * @param {any} [logger]
+   * @param {{ intervalMs?: number }} [options]
+   */
+  constructor(bot, inventoryManager, armorManager, eventBus = undefined, logger = undefined, options = {}) {
+    this.bot = bot;
+    this.inventory = inventoryManager;
+    this.armorManager = armorManager;
+    this.eventBus = eventBus;
+    this.logger = logger;
+    this.intervalMs = options.intervalMs || 2000;
+    this._interval = null;
+  }
+
+  start() {
+    if (this._interval) return;
+    // immediate check
+    this._checkAndEquip().catch(() => {});
+    this._interval = setInterval(() => {
+      this._checkAndEquip().catch(() => {});
+    }, this.intervalMs);
+  }
+
+  stop() {
+    if (this._interval) {
+      clearInterval(this._interval);
+      this._interval = null;
+    }
+  }
+
+  async _checkAndEquip() {
+    if (!this.bot || !this.bot.inventory) return;
+
+    try {
+      // Equip best armor first
+      if (this.armorManager && typeof this.armorManager.equipBestArmor === 'function') {
+        await this.armorManager.equipBestArmor();
+      }
+
+      // Equip best tools (pickaxe, axe, shovel, sword, bow)
+      await this._equipBestToolFor('_pickaxe');
+      await this._equipBestToolFor('_axe');
+      await this._equipBestToolFor('_shovel');
+      await this._equipBestToolFor('_sword');
+      // bows handled as ranged: try to keep in inventory, equip when appropriate
+
+    } catch (e) {
+      if (this.logger) this.logger.warn(`AutoEquip: check failed: ${e?.message || e}`);
+    }
+  }
+
+  async _equipBestToolFor(suffix) {
+    const items = this.bot.inventory.items();
+    const candidates = items.filter(i => i.name.endsWith(suffix));
+    if (!candidates || candidates.length === 0) return;
+    const materialRank = (name) => {
+      if (name.includes('netherite')) return 60;
+      if (name.includes('diamond')) return 50;
+      if (name.includes('iron')) return 40;
+      if (name.includes('stone')) return 30;
+      if (name.includes('golden') || name.includes('gold')) return 20;
+      if (name.includes('wooden') || name.includes('wood')) return 10;
+      return 0;
+    };
+
+    const getEnchantCount = (item) => {
+      try {
+        // try common locations for enchant tags safely
+        const nbt = item && item.nbt;
+        if (!nbt) return 0;
+        // prismarine representation varies; try multiple paths
+        const ench = nbt.value?.Enchantments || nbt.value?.ench || nbt.value?.tag?.ench;
+        if (Array.isArray(ench)) return ench.length;
+        // fallback for other shapes
+        return Object.keys(nbt.value || {}).filter(k => /ench/i.test(k)).length;
+      } catch (e) {
+        return 0;
+      }
+    };
+
+    const getDurabilityFactor = (item) => {
+      try {
+        // attempt common fields: Damage in nbt, damage property, or durability
+        const nbt = item && item.nbt;
+        const dmg = nbt?.value?.Damage?.value ?? item.damage ?? item.wear ?? item.durability;
+        const max = item.maxDamage ?? item.maxDurability ?? 100;
+        if (typeof dmg === 'number' && typeof max === 'number' && max > 0) {
+          const remaining = Math.max(0, (max - dmg) / max);
+          return remaining; // 0..1
+        }
+        return 1;
+      } catch (e) {
+        return 1;
+      }
+    };
+
+    const scoreItem = (item) => {
+      let score = materialRank(item.name || '');
+      score += getEnchantCount(item) * 8;
+      score += Math.round(getDurabilityFactor(item) * 10);
+      return score;
+    };
+
+    candidates.sort((a, b) => scoreItem(b) - scoreItem(a));
+    const best = candidates[0];
+
+    const held = this.bot.heldItem;
+    const heldScore = (held && held.name && held.name.endsWith(suffix)) ? scoreItem(held) : -1;
+    const bestScore = scoreItem(best);
+
+    if (bestScore > heldScore + 1) {
+      try {
+        await this.bot.equip(best, 'hand');
+        if (this.logger) this.logger.info(`AutoEquip: Equipped best tool ${best.name} (score ${bestScore})`);
+        if (this.eventBus) this.eventBus.emitEvent('autoequip.equipped', { item: best.name });
+      } catch (e) {
+        if (this.logger) this.logger.warn(`AutoEquip: Failed to equip ${best.name}`);
+      }
+    }
+
+    // Try to equip shield to off-hand if available
+    try {
+      const shields = this.bot.inventory.items().filter(i => i.name === 'shield');
+      if (shields.length > 0) {
+        const offhand = this.bot.heldItemInHand?.offHand || this.bot.inventory.slots[40] || null;
+        // if no shield currently in off-hand
+        if (!offhand || (offhand && offhand.name !== 'shield')) {
+          const shield = shields[0];
+          await this.bot.equip(shield, 'off-hand');
+          if (this.logger) this.logger.info('AutoEquip: Equipped shield to off-hand');
+          if (this.eventBus) this.eventBus.emitEvent('autoequip.equipped', { item: 'shield', slot: 'off-hand' });
+        }
+      }
+    } catch (e) {
+      // ignore off-hand equip failures
+    }
+  }
+}
+
+
+
+============================================================
+===== FILE: src/inventory/InventoryManager.js =====
+============================================================
+
+/**
+ * @file InventoryManager.js
+ * @description Менеджер инвентаря агента (заполненность, выгрузка предметов в сундук)
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../actions/ActuatorManager.js').ActuatorManager} ActuatorManager
+ * @typedef {import('../navigation/PathfinderAdapter.js').PathfinderAdapter} PathfinderAdapter
+ * @typedef {import('prismarine-block').Block} Block
+ */
+
+export class InventoryManager {
+  /**
+   * @param {Bot} bot 
+   * @param {ActuatorManager} actuator 
+   * @param {PathfinderAdapter} navigation 
+   */
+  constructor(bot, actuator, navigation) {
+    this.bot = bot;
+    this.actuator = actuator;
+    this.navigation = navigation;
+  }
+
+  /**
+   * Проверяет, заполнен ли инвентарь
+   * @returns {boolean}
+   */
+  isFull() {
+    if (!this.bot || !this.bot.inventory) return false;
+    return this.bot.inventory.emptySlotCount() === 0;
+  }
+
+  /**
+   * Складывает продукцию урожая в открытый сундук
+   * @param {Block} chestBlock 
+   * @param {string[]} cropItemNames 
+   */
+  async depositHarvestToChest(chestBlock, cropItemNames = ['wheat', 'carrot', 'potato', 'beetroot']) {
+    await this.navigation.gotoNear(chestBlock.position.x, chestBlock.position.y, chestBlock.position.z, 1);
+    const chestContainer = await this.actuator.openChest(chestBlock);
+
+    const items = this.bot.inventory.items();
+    for (const item of items) {
+      if (cropItemNames.includes(item.name)) {
+        await chestContainer.deposit(item.type, null, item.count);
+      }
+    }
+
+    chestContainer.close();
+  }
+}
+
+
+
+============================================================
+===== FILE: src/inventory/ToolManager.js =====
+============================================================
+
+/**
+ * @file ToolManager.js
+ * @description Менеджер инструментов (прочность, подбор лучшей мотыги/топора)
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('prismarine-item').Item} Item
+ * @typedef {import('../actions/ActuatorManager.js').ActuatorManager} ActuatorManager
+ */
+
+export class ToolManager {
+  /**
+   * @param {Bot} bot 
+   * @param {ActuatorManager} actuator 
+   */
+  constructor(bot, actuator) {
+    this.bot = bot;
+    this.actuator = actuator;
+    this.hoeNames = ['netherite_hoe', 'diamond_hoe', 'iron_hoe', 'stone_hoe', 'wooden_hoe'];
+  }
+
+  /**
+   * Находит и экипирует лучшую мотыгу в инвентаре
+   */
+  async equipBestHoe() {
+    if (!this.bot || !this.bot.inventory) return false;
+
+    const items = this.bot.inventory.items();
+    for (const hoeName of this.hoeNames) {
+      const hoe = items.find(i => i.name === hoeName);
+      if (hoe) {
+        await this.actuator.equip(hoe, 'hand');
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/llm/LMStudioClient.js =====
+============================================================
+
+/**
+ * @file LMStudioClient.js
+ * @description Клиент взаимодействия с локальной нейросетью через LM Studio (OpenAI API-совместимый сервер)
+ */
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {Object} LMStudioConfig
+ * @property {string} [url]
+ * @property {string} [model]
+ * @property {number} [timeoutMs]
+ */
+
+export class LMStudioClient {
+  /**
+   * @param {LMStudioConfig} [config] 
+   * @param {Logger} [logger] 
+   */
+  constructor(config = {}, logger = undefined) {
+    this.url = config.url || process.env.LM_STUDIO_URL || 'http://localhost:1234/v1/chat/completions';
+    this.model = config.model || process.env.LM_STUDIO_MODEL || 'local-model';
+    this.timeoutMs = config.timeoutMs || 15000;
+    this.logger = logger;
+  }
+
+  /**
+   * Отправляет запрос к LM Studio и возвращает текстовый ответ
+   * @param {string} prompt 
+   * @param {string} [systemContext] 
+   * @returns {Promise<string>}
+   */
+  async ask(prompt, systemContext = 'Ты — автономый Minecraft-бот Digital Farmer. Отвечай кратко (до 200 символов).') {
+    if (this.logger) {
+      this.logger.info(`LMStudioClient: Sending prompt: "${prompt}"`);
+    }
+
+    const payload = {
+      model: this.model,
+      messages: [
+        { role: 'system', content: systemContext },
+        { role: 'user', content: prompt }
+      ],
+      temperature: 0.7,
+      max_tokens: 150
+    };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    try {
+      const response = await fetch(this.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+
+      if (!response.ok) {
+        throw new Error(`LM Studio HTTP error: ${response.status} ${response.statusText}`);
+      }
+
+      const data = /** @type {any} */ (await response.json());
+      const reply = data?.choices?.[0]?.message?.content?.trim();
+
+      if (!reply) {
+        throw new Error('LM Studio returned empty response');
+      }
+
+      return reply;
+    } catch (err) {
+      const error = /** @type {Error} */ (err);
+      if (this.logger) {
+        this.logger.error(`LMStudioClient: Failed to fetch completion`, { error: error.message });
+      }
+      return `[Ошибка LM Studio]: ${error.message}`;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+
+
+============================================================
+===== FILE: src/llm/MultiAgentLLM.js =====
+============================================================
+
+/**
+ * @file MultiAgentLLM.js
+ * @description Несколько специализированных LLM для разных задач
+ */
+
+import { UniversalLLMClient } from './UniversalLLMClient.js';
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+/**
+ * Роли агентов
+ */
+const AGENT_ROLES = Object.freeze({
+  PLANNER: 'planner',
+  DIALOGUE: 'dialogue',
+  ANALYST: 'analyst',
+  COMBAT: 'combat',
+  BUILDER: 'builder'
+});
+
+/**
+ * Системные промпты для каждой роли
+ */
+const ROLE_PROMPTS = Object.freeze({
+  [AGENT_ROLES.PLANNER]: `Ты — планировщик задач для Minecraft-бота. 
+Анализируй цели и разбивай их на конкретные шаги.
+Отвечай кратко и структурированно. Формат: JSON с массивом steps.`,
+
+  [AGENT_ROLES.DIALOGUE]: `Ты — дружелюбный Minecraft-бот для общения с игроками.
+Отвечай естественно, с юмором, но кратко.
+Запоминай контекст разговора и обращайся по имени.`,
+
+  [AGENT_ROLES.ANALYST]: `Ты — аналитик игровой ситуации в Minecraft.
+Анализируй данные о мире, инвентаре, угрозах.
+Давай краткие, actionable рекомендации.`,
+
+  [AGENT_ROLES.COMBAT]: `Ты — боевой тактик Minecraft-бота.
+Оценивай угрозы, выбирай оружие и тактику.
+Приоритет — выживание бота.`,
+
+  [AGENT_ROLES.BUILDER]: `Ты — строитель в Minecraft.
+Планируй постройки, рассчитывай материалы.
+Давай пошаговые инструкции.`
+});
+
+export class MultiAgentLLM {
+  /**
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {Object} [options.providers] — конфигурация для каждой роли
+   */
+  constructor(logger = undefined, eventBus = undefined, options = {}) {
+    this.logger = logger;
+    this.eventBus = eventBus;
+
+    /** @type {Map<string, UniversalLLMClient>} */
+    this._agents = new Map();
+
+    /** @type {Map<string, Array>} */
+    this._conversationHistory = new Map();
+
+    // Инициализация агентов с конфигурацией по умолчанию
+    const providers = options.providers || {};
+    
+    for (const role of Object.values(AGENT_ROLES)) {
+      const config = providers[role] || {};
+      this._agents.set(role, new UniversalLLMClient(config, logger?.child(`LLM:${role}`)));
+      this._conversationHistory.set(role, []);
+    }
+
+    this._maxHistoryLength = options.maxHistoryLength || 10;
+  }
+
+  /**
+   * Запрос к конкретному агенту
+   * @param {string} role
+   * @param {string} prompt
+   * @param {Object} [options]
+   * @returns {Promise<string>}
+   */
+  async ask(role, prompt, options = {}) {
+    const agent = this._agents.get(role);
+    if (!agent) {
+      this.logger?.warn(`[MultiAgent] Unknown role: ${role}`);
+      return `[Error] Unknown agent role: ${role}`;
+    }
+
+    const systemPrompt = ROLE_PROMPTS[role] || 'Ты — полезный ассистент.';
+    
+    // Добавляем историю разговора
+    const history = this._conversationHistory.get(role) || [];
+    const contextPrompt = this._buildContextPrompt(prompt, history);
+
+    const response = await agent.ask(contextPrompt, systemPrompt, options);
+
+    // Сохраняем в историю
+    this._addToHistory(role, prompt, response);
+
+    this.eventBus?.emitEvent('llm:response', { role, prompt: prompt.slice(0, 50), response: response.slice(0, 100) });
+
+    return response;
+  }
+
+  /**
+   * Планирование задачи
+   * @param {string} goal
+   * @param {Object} [context]
+   * @returns {Promise<Object>}
+   */
+  async planTask(goal, context = {}) {
+    const prompt = `Цель: ${goal}
+Контекст: ${JSON.stringify(context)}
+
+Разбей на шаги (JSON):`;
+
+    const response = await this.ask(AGENT_ROLES.PLANNER, prompt);
+    
+    try {
+      const jsonMatch = response.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        return JSON.parse(jsonMatch[0]);
+      }
+    } catch {
+      // Fallback
+    }
+
+    return { steps: [{ action: 'manual', description: goal }] };
+  }
+
+  /**
+   * Диалог с игроком
+   * @param {string} playerName
+   * @param {string} message
+   * @returns {Promise<string>}
+   */
+  async chat(playerName, message) {
+    const prompt = `Игрок ${playerName}: "${message}"
+
+Ответь дружелюбно и кратко:`;
+
+    return this.ask(AGENT_ROLES.DIALOGUE, prompt);
+  }
+
+  /**
+   * Анализ ситуации
+   * @param {Object} gameState
+   * @returns {Promise<Object>}
+   */
+  async analyzeSituation(gameState) {
+    const prompt = `Текущее состояние:
+${JSON.stringify(gameState, null, 2)}
+
+Дай краткий анализ и рекомендации (JSON):`;
+
+    const response = await this.ask(AGENT_ROLES.ANALYST, prompt);
+    
+    try {
+      const jsonMatch = response.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        return JSON.parse(jsonMatch[0]);
+      }
+    } catch {
+      // Fallback
+    }
+
+    return { analysis: response, recommendations: [] };
+  }
+
+  /**
+   * Боевое решение
+   * @param {Object} combatState
+   * @returns {Promise<Object>}
+   */
+  async getCombatDecision(combatState) {
+    const prompt = `Боевая ситуация:
+${JSON.stringify(combatState, null, 2)}
+
+Выбери действие (JSON с полями action, target, reason):`;
+
+    const response = await this.ask(AGENT_ROLES.COMBAT, prompt);
+    
+    try {
+      const jsonMatch = response.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        return JSON.parse(jsonMatch[0]);
+      }
+    } catch {
+      // Fallback
+    }
+
+    return { action: 'flee', reason: 'fallback' };
+  }
+
+  /**
+   * Построение контекста с историей
+   * @param {string} prompt
+   * @param {Array} history
+   * @returns {string}
+   * @private
+   */
+  _buildContextPrompt(prompt, history) {
+    if (history.length === 0) return prompt;
+
+    let context = 'История разговора:\n';
+    for (const entry of history.slice(-5)) {
+      context += `User: ${entry.prompt}\nAssistant: ${entry.response}\n\n`;
+    }
+    context += `User: ${prompt}`;
+    
+    return context;
+  }
+
+  /**
+   * Добавление в историю
+   * @param {string} role
+   * @param {string} prompt
+   * @param {string} response
+   * @private
+   */
+  _addToHistory(role, prompt, response) {
+    const history = this._conversationHistory.get(role) || [];
+    history.push({ prompt, response, timestamp: Date.now() });
+    
+    // Ограничение размера
+    while (history.length > this._maxHistoryLength) {
+      history.shift();
+    }
+    
+    this._conversationHistory.set(role, history);
+  }
+
+  /**
+   * Очистка истории для роли
+   * @param {string} role
+   */
+  clearHistory(role) {
+    this._conversationHistory.set(role, []);
+  }
+
+  /**
+   * Статистика всех агентов
+   * @returns {Object}
+   */
+  getStats() {
+    const stats = {};
+    for (const [role, agent] of this._agents) {
+      stats[role] = agent.getStats();
+    }
+    return stats;
+  }
+
+  /**
+   * Доступные роли
+   * @returns {string[]}
+   */
+  getAvailableRoles() {
+    return Object.values(AGENT_ROLES);
+  }
+}
+
+
+============================================================
+===== FILE: src/llm/NaturalCommandProcessor.js =====
+============================================================
+
+/**
+ * @file NaturalCommandProcessor.js
+ * @description Обработчик команд на естественном языке через LLM
+ * Пишешь "сходи за деревом" → бот понимает и выполняет
+ */
+
+import { UniversalLLMClient } from './UniversalLLMClient.js';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+const COMMAND_SYSTEM_PROMPT = `Ты — интерпретатор команд для Minecraft-бота. Преобразуй команду пользователя в JSON-действие.
+
+ФОРМАТ ОТВЕТА (строго JSON):
+{
+  "action": "название_действия",
+  "params": { ... },
+  "response": "что ответить пользователю"
+}
+
+ДОСТУПНЫЕ ДЕЙСТВИЯ:
+- "farm" — начать фермерство
+- "stop" — остановиться
+- "follow" — следовать за игроком (params: { player: "ник" })
+- "goto" — идти к координатам (params: { x, y, z })
+- "collect" — собрать предмет (params: { item: "название" })
+- "mine" — добыть блок (params: { block: "название", count: число })
+- "chop" — рубить дерево (params: { count: число })
+- "deposit" — сложить в сундук
+- "eat" — поесть
+- "status" — показать статус
+- "come" — подойти к игроку
+- "guard" — охранять позицию
+- "chat" — просто ответить (params: { message: "текст" })
+
+ПРИМЕРЫ:
+"сходи за деревом" → {"action": "chop", "params": {"count": 10}, "response": "Иду рубить дерево"}
+"подойди ко мне" → {"action": "come", "params": {}, "response": "Иду к тебе"}
+"собери пшеницу" → {"action": "farm", "params": {}, "response": "Начинаю сбор пшеницы"}
+"стой на месте" → {"action": "stop", "params": {}, "response": "Останавливаюсь"}
+
+Отвечай ТОЛЬКО JSON.`;
+
+export class NaturalCommandProcessor {
+  /**
+   * @param {Bot} bot 
+   * @param {Logger} logger 
+   * @param {EventBus} eventBus 
+   */
+  constructor(bot, logger, eventBus) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.llm = new UniversalLLMClient({}, logger);
+    this.processingQueue = [];
+    this.isProcessing = false;
+  }
+
+  /**
+   * Обрабатывает команду на естественном языке
+   * @param {string} username — кто отправил
+   * @param {string} message — текст команды
+   * @param {boolean} isPrivate — личное сообщение?
+   * @returns {Promise<Object>} — результат обработки
+   */
+  async processCommand(username, message, isPrivate = false) {
+    this.logger.info(`[NLP] Processing command from ${username}: "${message}"`);
+
+    // Добавляем контекст о текущем состоянии бота
+    const context = this._getBotContext();
+    
+    const prompt = `КОНТЕКСТ БОТА:
+${JSON.stringify(context, null, 2)}
+
+КОМАНДА ОТ ИГРОКА "${username}":
+"${message}"
+
+Преобразуй в JSON-действие:`;
+
+    try {
+      const response = await this.llm.ask(prompt, COMMAND_SYSTEM_PROMPT);
+      const command = this._parseCommand(response);
+      
+      if (command) {
+        // Выполняем действие
+        await this._executeCommand(command, username);
+        return { success: true, command };
+      } else {
+        return { success: false, error: 'Failed to parse command' };
+      }
+    } catch (err) {
+      this.logger.error('[NLP] Command processing failed', { error: err.message });
+      return { success: false, error: err.message };
+    }
+  }
+
+  /**
+   * Получает текущий контекст бота для LLM
+   * @returns {Object}
+   * @private
+   */
+  _getBotContext() {
+    const pos = this.bot.entity?.position;
+    return {
+      position: pos ? { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) } : null,
+      health: this.bot.health,
+      food: this.bot.food,
+      inventory: this.bot.inventory.items().map(i => i.name).slice(0, 10),
+      nearbyPlayers: Object.keys(this.bot.players).filter(p => p !== this.bot.username).slice(0, 5)
+    };
+  }
+
+  /**
+   * Парсит JSON из ответа LLM
+   * @param {string} response 
+   * @returns {Object|null}
+   * @private
+   */
+  _parseCommand(response) {
+    try {
+      const jsonMatch = response.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        return JSON.parse(jsonMatch[0]);
+      }
+    } catch (err) {
+      this.logger.warn('[NLP] Failed to parse LLM response', { response });
+    }
+    return null;
+  }
+
+  /**
+   * Выполняет распознанную команду
+   * @param {Object} command 
+   * @param {string} username 
+   * @private
+   */
+  async _executeCommand(command, username) {
+    const { action, params = {}, response } = command;
+    
+    this.logger.info(`[NLP] Executing: ${action}`, params);
+    
+    // Отправляем ответ пользователю
+    if (response) {
+      this.bot.chat(`/msg ${username} ${response}`);
+    }
+
+    // Эмитим событие для других модулей
+    this.eventBus.emitEvent('nlp:command', { action, params, username });
+
+    switch (action) {
+      case 'farm':
+        this.eventBus.emitEvent('agent:goal_selected', { goal: 'farm' });
+        break;
+        
+      case 'stop':
+        this.eventBus.emitEvent('agent:goal_selected', { goal: 'idle' });
+        this.bot.pathfinder?.setGoal(null);
+        break;
+        
+      case 'follow':
+      case 'come':
+        const targetPlayer = params.player || username;
+        const player = this.bot.players[targetPlayer];
+        if (player?.entity) {
+          this.eventBus.emitEvent('agent:goal_selected', { 
+            goal: 'follow', 
+            target: player.entity.position,
+            player: targetPlayer
+          });
+        }
+        break;
+        
+      case 'goto':
+        if (params.x !== undefined && params.y !== undefined && params.z !== undefined) {
+          this.eventBus.emitEvent('agent:goal_selected', {
+            goal: 'goto',
+            target: { x: params.x, y: params.y, z: params.z }
+          });
+        }
+        break;
+        
+      case 'collect':
+        this.eventBus.emitEvent('agent:goal_selected', {
+          goal: 'collect',
+          item: params.item
+        });
+        break;
+        
+      case 'mine':
+        this.eventBus.emitEvent('agent:goal_selected', {
+          goal: 'mine',
+          block: params.block,
+          count: params.count || 1
+        });
+        break;
+        
+      case 'chop':
+        this.eventBus.emitEvent('agent:goal_selected', {
+          goal: 'chop',
+          count: params.count || 5
+        });
+        break;
+        
+      case 'deposit':
+        this.eventBus.emitEvent('agent:goal_selected', { goal: 'deposit' });
+        break;
+        
+      case 'eat':
+        await this._eatFood();
+        break;
+        
+      case 'status':
+        const status = this._getStatusText();
+        this.bot.chat(`/msg ${username} ${status}`);
+        break;
+        
+      case 'guard':
+        this.eventBus.emitEvent('agent:goal_selected', {
+          goal: 'guard',
+          position: this.bot.entity?.position?.clone()
+        });
+        break;
+        
+      case 'chat':
+        // Просто ответ, уже отправлен выше
+        break;
+        
+      default:
+        this.logger.warn(`[NLP] Unknown action: ${action}`);
+    }
+  }
+
+  /**
+   * Ест еду из инвентаря
+   * @private
+   */
+  async _eatFood() {
+    const foodItems = ['bread', 'apple', 'cooked_beef', 'cooked_porkchop', 'carrot', 'potato', 'beetroot', 'cookie'];
+    const food = this.bot.inventory.items().find(item => 
+      foodItems.some(f => item.name.includes(f))
+    );
+    
+    if (food) {
+      try {
+        await this.bot.equip(food, 'hand');
+        await this.bot.consume();
+        this.logger.info(`[NLP] Ate ${food.name}`);
+      } catch (err) {
+        this.logger.warn('[NLP] Failed to eat', { error: err.message });
+      }
+    }
+  }
+
+  /**
+   * Формирует текст статуса
+   * @returns {string}
+   * @private
+   */
+  _getStatusText() {
+    const pos = this.bot.entity?.position;
+    return `[Status] HP:${this.bot.health}/20 Food:${this.bot.food}/20 Pos:${pos ? `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}` : 'unknown'}`;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/llm/UniversalLLMClient.js =====
+============================================================
+
+/**
+ * @file UniversalLLMClient.js
+ * @description Универсальный LLM-клиент с поддержкой OpenAI, Anthropic, LM Studio, Ollama
+ */
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+/**
+ * Конфигурация LLM-провайдера
+ * @typedef {Object} LLMConfig
+ * @property {string} [provider] — 'openai' | 'anthropic' | 'lmstudio' | 'ollama' | 'auto'
+ * @property {string} [apiKey] — API ключ (для OpenAI/Anthropic)
+ * @property {string} [baseUrl] — URL API
+ * @property {string} [model] — название модели
+ * @property {number} [timeoutMs] — таймаут запроса
+ * @property {number} [maxTokens] — максимум токенов в ответе
+ * @property {number} [temperature] — температура генерации
+ */
+
+export class UniversalLLMClient {
+  /**
+   * @param {LLMConfig} [config] 
+   * @param {Logger} [logger] 
+   */
+  constructor(config = {}, logger = undefined) {
+    this.logger = logger;
+    
+    // Авто-определение провайдера из env
+    this.provider = config.provider || this._detectProvider();
+    this.apiKey = config.apiKey || process.env.LLM_API_KEY || process.env.OPENAI_API_KEY || '';
+    this.baseUrl = config.baseUrl || this._getDefaultUrl();
+    this.model = config.model || this._getDefaultModel();
+    this.timeoutMs = config.timeoutMs || 30000;
+    this.maxTokens = config.maxTokens || 500;
+    this.temperature = config.temperature || 0.7;
+    
+    this._requestCount = 0;
+    this._errorCount = 0;
+    this._totalLatencyMs = 0;
+  }
+
+  /**
+   * Авто-определение провайдера из переменных окружения
+   * @returns {string}
+   * @private
+   */
+  _detectProvider() {
+    if (process.env.OPENAI_API_KEY) return 'openai';
+    if (process.env.ANTHROPIC_API_KEY) return 'anthropic';
+    if (process.env.OLLAMA_HOST) return 'ollama';
+    if (process.env.LM_STUDIO_URL) return 'lmstudio';
+    return 'lmstudio'; // По умолчанию LM Studio
+  }
+
+  /**
+   * URL по умолчанию для провайдера
+   * @returns {string}
+   * @private
+   */
+  _getDefaultUrl() {
+    switch (this.provider) {
+      case 'openai':
+        return 'https://api.openai.com/v1/chat/completions';
+      case 'anthropic':
+        return 'https://api.anthropic.com/v1/messages';
+      case 'ollama':
+        return process.env.OLLAMA_HOST || 'http://localhost:11434/api/chat';
+      case 'lmstudio':
+      default:
+        return process.env.LM_STUDIO_URL || 'http://localhost:1234/v1/chat/completions';
+    }
+  }
+
+  /**
+   * Модель по умолчанию для провайдера
+   * @returns {string}
+   * @private
+   */
+  _getDefaultModel() {
+    switch (this.provider) {
+      case 'openai':
+        return process.env.OPENAI_MODEL || 'gpt-4o-mini';
+      case 'anthropic':
+        return process.env.ANTHROPIC_MODEL || 'claude-3-haiku-20240307';
+      case 'ollama':
+        return process.env.OLLAMA_MODEL || 'llama3.2';
+      case 'lmstudio':
+      default:
+        return process.env.LM_STUDIO_MODEL || 'local-model';
+    }
+  }
+
+  /**
+   * Главный метод — отправляет запрос к LLM
+   * @param {string} prompt — пользовательский промпт
+   * @param {string} [systemPrompt] — системный промпт
+   * @param {Object} [options] — дополнительные опции
+   * @returns {Promise<string>}
+   */
+  async ask(prompt, systemPrompt = 'Ты — полезный ассистент.', options = {}) {
+    const startTime = Date.now();
+    this._requestCount++;
+
+    try {
+      let response;
+      
+      switch (this.provider) {
+        case 'openai':
+        case 'lmstudio':
+          response = await this._callOpenAICompatible(prompt, systemPrompt, options);
+          break;
+        case 'anthropic':
+          response = await this._callAnthropic(prompt, systemPrompt, options);
+          break;
+        case 'ollama':
+          response = await this._callOllama(prompt, systemPrompt, options);
+          break;
+        default:
+          response = await this._callOpenAICompatible(prompt, systemPrompt, options);
+      }
+
+      this._totalLatencyMs += Date.now() - startTime;
+      return response;
+      
+    } catch (err) {
+      this._errorCount++;
+      this.logger?.error(`[LLM] Request failed (${this.provider})`, { error: err.message });
+      return `[LLM Error]: ${err.message}`;
+    }
+  }
+
+  /**
+   * OpenAI-совместимый API (OpenAI, LM Studio, Together, etc.)
+   * @param {string} prompt
+   * @param {string} systemPrompt
+   * @param {Object} [options]
+   * @param {string} [options.model]
+   * @param {number} [options.temperature]
+   * @param {number} [options.maxTokens]
+   * @returns {Promise<string>}
+   * @private
+   */
+  async _callOpenAICompatible(prompt, systemPrompt, options = {}) {
+    const payload = {
+      model: options.model || this.model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: prompt }
+      ],
+      temperature: options.temperature ?? this.temperature,
+      max_tokens: options.maxTokens || this.maxTokens
+    };
+
+    const headers = {
+      'Content-Type': 'application/json'
+    };
+    
+    if (this.apiKey) {
+      headers['Authorization'] = `Bearer ${this.apiKey}`;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    try {
+      const response = await fetch(this.baseUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(`HTTP ${response.status}: ${errorText.slice(0, 200)}`);
+      }
+
+      const data = await response.json();
+      return data?.choices?.[0]?.message?.content?.trim() || '';
+      
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Anthropic API (Claude)
+   * @param {string} prompt
+   * @param {string} systemPrompt
+   * @param {Object} [options]
+   * @param {string} [options.model]
+   * @param {number} [options.maxTokens]
+   * @returns {Promise<string>}
+   * @private
+   */
+  async _callAnthropic(prompt, systemPrompt, options = {}) {
+    const payload = {
+      model: options.model || this.model,
+      max_tokens: options.maxTokens || this.maxTokens,
+      system: systemPrompt,
+      messages: [
+        { role: 'user', content: prompt }
+      ]
+    };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    try {
+      const response = await fetch(this.baseUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': this.apiKey,
+          'anthropic-version': '2023-06-01'
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(`HTTP ${response.status}: ${errorText.slice(0, 200)}`);
+      }
+
+      const data = await response.json();
+      return data?.content?.[0]?.text?.trim() || '';
+      
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Ollama API
+   * @param {string} prompt
+   * @param {string} systemPrompt
+   * @param {Object} [options]
+   * @param {string} [options.model]
+   * @param {number} [options.temperature]
+   * @param {number} [options.maxTokens]
+   * @returns {Promise<string>}
+   * @private
+   */
+  async _callOllama(prompt, systemPrompt, options = {}) {
+    const payload = {
+      model: options.model || this.model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: prompt }
+      ],
+      stream: false,
+      options: {
+        temperature: options.temperature ?? this.temperature,
+        num_predict: options.maxTokens || this.maxTokens
+      }
+    };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    try {
+      const response = await fetch(this.baseUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(`HTTP ${response.status}: ${errorText.slice(0, 200)}`);
+      }
+
+      const data = await response.json();
+      return data?.message?.content?.trim() || '';
+      
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Отправляет запрос с изображением к LLM (Vision API)
+   * @param {string} prompt 
+   * @param {string} systemPrompt 
+   * @param {string} base64Image - Base64 encoded image
+   * @returns {Promise<string>}
+   */
+  async askWithVision(prompt, systemPrompt = 'Ты — полезный ассистент.', base64Image) {
+    const startTime = Date.now();
+    this._requestCount++;
+
+    try {
+      let response;
+      
+      switch (this.provider) {
+        case 'openai':
+        case 'lmstudio':
+          response = await this._callOpenAICompatibleVision(prompt, systemPrompt, base64Image);
+          break;
+        case 'ollama':
+          response = await this._callOllamaVision(prompt, systemPrompt, base64Image);
+          break;
+        default:
+          response = await this._callOpenAICompatibleVision(prompt, systemPrompt, base64Image);
+      }
+
+      this._totalLatencyMs += Date.now() - startTime;
+      return response;
+      
+    } catch (err) {
+      this._errorCount++;
+      this.logger?.error(`[LLM] Vision request failed (${this.provider})`, { error: err.message });
+      return `[LLM Error]: ${err.message}`;
+    }
+  }
+
+  /**
+   * OpenAI-совместимый API с поддержкой Vision
+   * @param {string} prompt
+   * @param {string} systemPrompt
+   * @param {string} base64Image
+   * @returns {Promise<string>}
+   * @private
+   */
+  async _callOpenAICompatibleVision(prompt, systemPrompt, base64Image) {
+    const payload = {
+      model: this.model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { 
+          role: 'user', 
+          content: [
+            { type: 'text', text: prompt },
+            { type: 'image_url', image_url: { url: `data:image/png;base64,${base64Image}` } }
+          ]
+        }
+      ],
+      temperature: this.temperature,
+      max_tokens: this.maxTokens
+    };
+
+    const headers = {
+      'Content-Type': 'application/json'
+    };
+    
+    if (this.apiKey) {
+      headers['Authorization'] = `Bearer ${this.apiKey}`;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    try {
+      const response = await fetch(this.baseUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(`HTTP ${response.status}: ${errorText.slice(0, 200)}`);
+      }
+
+      const data = await response.json();
+      return data?.choices?.[0]?.message?.content?.trim() || '';
+      
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Ollama API с поддержкой Vision
+   * @param {string} prompt
+   * @param {string} systemPrompt
+   * @param {string} base64Image
+   * @returns {Promise<string>}
+   * @private
+   */
+  async _callOllamaVision(prompt, systemPrompt, base64Image) {
+    const payload = {
+      model: this.model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { 
+          role: 'user', 
+          content: prompt,
+          images: [base64Image]
+        }
+      ],
+      stream: false
+    };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    try {
+      const response = await fetch(this.baseUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(`HTTP ${response.status}: ${errorText.slice(0, 200)}`);
+      }
+
+      const data = await response.json();
+      return data?.message?.content?.trim() || '';
+      
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Проверяет доступность LLM
+   * @returns {Promise<boolean>}
+   */
+  async isAvailable() {
+    try {
+      const response = await this.ask('Hi', 'Respond with just "ok"', { maxTokens: 10 });
+      return !response.startsWith('[LLM Error]');
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Статистика использования
+   * @returns {Object}
+   */
+  getStats() {
+    return {
+      provider: this.provider,
+      model: this.model,
+      requests: this._requestCount,
+      errors: this._errorCount,
+      avgLatencyMs: this._requestCount > 0 ? Math.round(this._totalLatencyMs / this._requestCount) : 0,
+      successRate: this._requestCount > 0 
+        ? ((this._requestCount - this._errorCount) / this._requestCount * 100).toFixed(1) + '%'
+        : 'N/A'
+    };
+  }
+}
+
+
+
+============================================================
+===== FILE: src/logger/Logger.js =====
+============================================================
+
+/**
+ * @file Logger.js
+ * @description Логгер на базе Winston с 5 уровнями: DEBUG, INFO, WARN, ERROR, FATAL
+ * Исправлена утечка памяти при создании child-логгеров
+ */
+
+import winston from 'winston';
+import path from 'path';
+import fs from 'fs';
+
+/**
+ * @typedef {Object} LoggerConfig
+ * @property {string} [level]
+ * @property {string} [logDir]
+ * @property {boolean} [saveToFile]
+ */
+
+const customLevels = {
+  levels: {
+    fatal: 0,
+    error: 1,
+    warn: 2,
+    info: 3,
+    debug: 4
+  },
+  colors: {
+    fatal: 'red bold',
+    error: 'red',
+    warn: 'yellow',
+    info: 'green',
+    debug: 'blue'
+  }
+};
+
+winston.addColors(customLevels.colors);
+
+/**
+ * Безопасная сериализация мета-данных
+ * @param {any} obj
+ * @returns {string}
+ */
+function safeStringify(obj) {
+  try {
+    const seen = new WeakSet();
+    return JSON.stringify(obj, (key, value) => {
+      if (typeof value === 'object' && value !== null) {
+        if (seen.has(value)) return '[Circular]';
+        seen.add(value);
+      }
+      if (typeof value === 'bigint') return value.toString();
+      return value;
+    });
+  } catch {
+    return '[Unserializable meta]';
+  }
+}
+
+export class Logger {
+  /**
+   * @param {LoggerConfig} [config]
+   */
+  constructor(config = {}) {
+    const logLevel = config.level || 'info';
+    const logDir = config.logDir || path.join(process.cwd(), 'logs');
+    const saveToFile = config.saveToFile !== false;
+
+    // Создаём директорию логов
+    if (saveToFile && !fs.existsSync(logDir)) {
+      fs.mkdirSync(logDir, { recursive: true });
+    }
+
+    /** @type {winston.transport[]} */
+    const transports = [
+      new winston.transports.Console({
+        format: winston.format.combine(
+          winston.format.colorize(),
+          winston.format.printf(({ timestamp, level, message, module }) => {
+            const mod = module ? `[${module}] ` : '';
+            return `${timestamp} ${level}: ${mod}${message}`;
+          })
+        )
+      })
+    ];
+
+    if (saveToFile) {
+      transports.push(
+        new winston.transports.File({
+          filename: path.join(logDir, 'error.log'),
+          level: 'error',
+          maxsize: 5242880,
+          maxFiles: 5
+        }),
+        new winston.transports.File({
+          filename: path.join(logDir, 'combined.log'),
+          maxsize: 5242880,
+          maxFiles: 5
+        })
+      );
+    }
+
+    this._winston = winston.createLogger({
+      levels: customLevels.levels,
+      level: logLevel,
+      format: winston.format.combine(
+        winston.format.timestamp({ format: 'YYYY-MM-DD HH:mm:ss' }),
+        winston.format.errors({ stack: true }),
+        winston.format.printf(({ timestamp, level, message, stack, module, ...meta }) => {
+          const mod = module ? `[${module}] ` : '';
+          let msg = `${timestamp} [${level.toUpperCase()}] ${mod}${message}`;
+          if (Object.keys(meta).length > 0) {
+            msg += ` ${safeStringify(meta)}`;
+          }
+          if (stack) {
+            msg += `\n${stack}`;
+          }
+          return msg;
+        })
+      ),
+      transports
+    });
+
+    this._moduleName = null;
+  }
+
+  /**
+   * @param {string} message
+   * @param {Record<string, any>} [meta]
+   */
+  debug(message, meta) {
+    this._winston.debug(message, meta);
+  }
+
+  /**
+   * @param {string} message
+   * @param {Record<string, any>} [meta]
+   */
+  info(message, meta) {
+    this._winston.info(message, meta);
+  }
+
+  /**
+   * @param {string} message
+   * @param {Record<string, any>} [meta]
+   */
+  warn(message, meta) {
+    this._winston.warn(message, meta);
+  }
+
+  /**
+   * @param {string} message
+   * @param {Record<string, any>} [meta]
+   */
+  error(message, meta) {
+    this._winston.error(message, meta);
+  }
+
+  /**
+   * @param {string} message
+   * @param {Record<string, any>} [meta]
+   */
+  fatal(message, meta) {
+    this._winston.log('fatal', message, meta);
+  }
+
+  /**
+   * Создаёт child-логгер БЕЗ утечки памяти
+   * Использует shared winston instance с добавлением module label
+   * @param {string} moduleName
+   * @returns {Logger}
+   */
+  child(moduleName) {
+    // Создаём лёгкий wrapper без нового winston instance
+    const childLogger = Object.create(Logger.prototype);
+    childLogger._winston = this._winston.child({ module: moduleName });
+    childLogger._moduleName = moduleName;
+    return childLogger;
+  }
+
+  /**
+   * Закрытие логгера (flush всех транспортов)
+   * @returns {Promise<void>}
+   */
+  async close() {
+    return new Promise((resolve) => {
+      this._winston.end(() => resolve());
+    });
+  }
+}
+
+
+
+============================================================
+===== FILE: src/memory/MemoryManager.js =====
+============================================================
+
+/**
+ * @file MemoryManager.js
+ * @description Менеджер оперативной и долговременной памяти агента
+ */
+
+import { SQLiteMemoryStorage } from './SQLiteMemoryStorage.js';
+
+/**
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class MemoryManager {
+  /**
+   * @param {SQLiteMemoryStorage|import('./MemoryStorage.js').MemoryStorage} [storage] 
+   * @param {EventBus} [eventBus] 
+   * @param {Logger} [logger] 
+   */
+  constructor(storage = undefined, eventBus = undefined, logger = undefined) {
+    this.storage = storage || new SQLiteMemoryStorage('./data', logger);
+    this.eventBus = eventBus;
+    this.logger = logger;
+
+    this.data = {
+      stats: { harvestedTotal: 0, replantedTotal: 0 },
+      chests: {},
+      fields: {}
+    };
+
+    this.loadAll();
+  }
+
+  /**
+   * Загрузка памяти с диска
+   */
+  loadAll() {
+    const loaded = this.storage.load('bot_memory', null);
+    if (loaded) {
+      this.data = { ...this.data, ...loaded };
+      if (this.logger) {
+        this.logger.info('MemoryManager: Memory loaded from disk.');
+      }
+    }
+  }
+
+  /**
+   * Сохранение памяти на диск
+   */
+  saveAll() {
+    this.storage.save('bot_memory', this.data);
+    if (this.eventBus) {
+      this.eventBus.emitEvent('memory.saved', { timestamp: Date.now() });
+    }
+  }
+
+  /**
+   * Инкремент статистики урожая
+   * @param {number} [count=1] 
+   */
+  addHarvestCount(count = 1) {
+    this.data.stats.harvestedTotal += count;
+  }
+}
+
+
+
+
+============================================================
+===== FILE: src/memory/MemoryRAG.js =====
+============================================================
+
+/**
+ * @file MemoryRAG.js
+ * @description Долгосрочная память с векторным поиском (RAG)
+ * Использует локальные эмбеддинги и cosine similarity для поиска
+ */
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('./SQLiteMemoryStorage.js').SQLiteMemoryStorage} SQLiteMemoryStorage
+ */
+
+/**
+ * @typedef {Object} MemoryEntry
+ * @property {string} id
+ * @property {string} text
+ * @property {number[]} embedding
+ * @property {Object} metadata
+ * @property {number} timestamp
+ */
+
+/**
+ * Простой токенизатор для создания эмбеддингов
+ */
+class SimpleTokenizer {
+  constructor() {
+    this.vocab = new Map();
+    this.vocabSize = 0;
+    this.embeddingDim = 64;
+  }
+
+  /**
+   * Токенизация текста
+   * @param {string} text
+   * @returns {string[]}
+   */
+  tokenize(text) {
+    return text.toLowerCase()
+      .replace(/[^\w\sа-яё]/gi, '')
+      .split(/\s+/)
+      .filter(t => t.length > 1);
+  }
+
+  /**
+   * Создание эмбеддинга для текста
+   * @param {string} text
+   * @returns {number[]}
+   */
+  embed(text) {
+    const tokens = this.tokenize(text);
+    const embedding = new Array(this.embeddingDim).fill(0);
+
+    for (const token of tokens) {
+      // Простой hash-based embedding
+      const hash = this._hash(token);
+      for (let i = 0; i < this.embeddingDim; i++) {
+        embedding[i] += Math.sin(hash * (i + 1)) * 0.1;
+      }
+    }
+
+    // Нормализация
+    const norm = Math.sqrt(embedding.reduce((a, b) => a + b * b, 0));
+    if (norm > 0) {
+      for (let i = 0; i < this.embeddingDim; i++) {
+        embedding[i] /= norm;
+      }
+    }
+
+    return embedding;
+  }
+
+  /**
+   * @param {string} str
+   * @returns {number}
+   * @private
+   */
+  _hash(str) {
+    let hash = 0;
+    for (let i = 0; i < str.length; i++) {
+      const char = str.charCodeAt(i);
+      hash = ((hash << 5) - hash) + char;
+      hash = hash & hash;
+    }
+    return Math.abs(hash);
+  }
+}
+
+export class MemoryRAG {
+  /**
+   * @param {SQLiteMemoryStorage} storage
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {number} [options.maxMemories]
+   * @param {number} [options.similarityThreshold]
+   */
+  constructor(storage, logger = undefined, eventBus = undefined, options = {}) {
+    this.storage = storage;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.maxMemories = options.maxMemories || 10000;
+    this.similarityThreshold = options.similarityThreshold || 0.7;
+
+    this.tokenizer = new SimpleTokenizer();
+    
+    /** @type {Map<string, MemoryEntry>} */
+    this._memoryCache = new Map();
+    this._cacheLoaded = false;
+  }
+
+  /**
+   * Инициализация — загрузка кэша из БД
+   */
+  async init() {
+    if (this._cacheLoaded) return;
+
+    try {
+      const memories = this.storage.load('rag_memories', []);
+      for (const mem of memories) {
+        this._memoryCache.set(mem.id, mem);
+      }
+      this._cacheLoaded = true;
+      this.logger?.info(`[MemoryRAG] Loaded ${this._memoryCache.size} memories`);
+    } catch (err) {
+      this.logger?.warn('[MemoryRAG] Failed to load cache', { error: err.message });
+    }
+  }
+
+  /**
+   * Сохранение памяти
+   * @param {string} text
+   * @param {Object} [metadata]
+   * @returns {string} ID записи
+   */
+  async remember(text, metadata = {}) {
+    await this.init();
+
+    const id = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const embedding = this.tokenizer.embed(text);
+
+    const entry = {
+      id,
+      text,
+      embedding,
+      metadata,
+      timestamp: Date.now()
+    };
+
+    this._memoryCache.set(id, entry);
+
+    // Ограничение размера кэша
+    if (this._memoryCache.size > this.maxMemories) {
+      const oldestKey = this._memoryCache.keys().next().value;
+      this._memoryCache.delete(oldestKey);
+    }
+
+    // Персистентное сохранение
+    this._persist();
+
+    this.eventBus?.emitEvent('memory:stored', { id, text: text.slice(0, 50) });
+    return id;
+  }
+
+  /**
+   * Поиск похожих воспоминаний
+   * @param {string} query
+   * @param {number} [topK=5]
+   * @returns {Array<{ entry: MemoryEntry, similarity: number }>}
+   */
+  async recall(query, topK = 5) {
+    await this.init();
+
+    const queryEmbedding = this.tokenizer.embed(query);
+    const results = [];
+
+    for (const entry of this._memoryCache.values()) {
+      const similarity = this._cosineSimilarity(queryEmbedding, entry.embedding);
+      
+      if (similarity >= this.similarityThreshold) {
+        results.push({ entry, similarity });
+      }
+    }
+
+    // Сортировка по схожести
+    results.sort((a, b) => b.similarity - a.similarity);
+
+    return results.slice(0, topK);
+  }
+
+  /**
+   * Получение контекста для LLM
+   * @param {string} query
+   * @param {number} [maxTokens=500]
+   * @returns {string}
+   */
+  async getContext(query, maxTokens = 500) {
+    const memories = await this.recall(query, 5);
+    
+    if (memories.length === 0) {
+      return '';
+    }
+
+    let context = 'Релевантные воспоминания:\n';
+    let tokenCount = 0;
+
+    for (const { entry, similarity } of memories) {
+      const line = `- ${entry.text} (схожесть: ${(similarity * 100).toFixed(0)}%)\n`;
+      const lineTokens = line.split(/\s+/).length;
+      
+      if (tokenCount + lineTokens > maxTokens) break;
+      
+      context += line;
+      tokenCount += lineTokens;
+    }
+
+    return context;
+  }
+
+  /**
+   * Cosine similarity между двумя векторами
+   * @param {number[]} a
+   * @param {number[]} b
+   * @returns {number}
+   * @private
+   */
+  _cosineSimilarity(a, b) {
+    if (a.length !== b.length) return 0;
+
+    let dotProduct = 0;
+    let normA = 0;
+    let normB = 0;
+
+    for (let i = 0; i < a.length; i++) {
+      dotProduct += a[i] * b[i];
+      normA += a[i] * a[i];
+      normB += b[i] * b[i];
+    }
+
+    const denominator = Math.sqrt(normA) * Math.sqrt(normB);
+    return denominator === 0 ? 0 : dotProduct / denominator;
+  }
+
+  /**
+   * Персистентное сохранение в БД
+   * @private
+   */
+  _persist() {
+    try {
+      const memories = Array.from(this._memoryCache.values());
+      this.storage.save('rag_memories', memories);
+    } catch (err) {
+      this.logger?.warn('[MemoryRAG] Persist failed', { error: err.message });
+    }
+  }
+
+  /**
+   * Удаление памяти
+   * @param {string} id
+   * @returns {boolean}
+   */
+  async forget(id) {
+    const deleted = this._memoryCache.delete(id);
+    if (deleted) {
+      this._persist();
+    }
+    return deleted;
+  }
+
+  /**
+   * Очистка всех воспоминаний
+   */
+  async clear() {
+    this._memoryCache.clear();
+    this._persist();
+    this.logger?.info('[MemoryRAG] All memories cleared');
+  }
+
+  /**
+   * Статистика
+   * @returns {Object}
+   */
+  getStats() {
+    return {
+      totalMemories: this._memoryCache.size,
+      maxMemories: this.maxMemories,
+      similarityThreshold: this.similarityThreshold
+    };
+  }
+}
+
+
+============================================================
+===== FILE: src/memory/MemoryStorage.js =====
+============================================================
+
+/**
+ * @file MemoryStorage.js
+ * @description Слой долгосрочного хранения данных состояния бота в формате JSON
+ */
+
+import fs from 'fs';
+import path from 'path';
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class MemoryStorage {
+  /**
+   * @param {string} [storageDir='./data'] 
+   * @param {Logger} [logger] 
+   */
+  constructor(storageDir = './data', logger = undefined) {
+    this.storageDir = path.resolve(process.cwd(), storageDir);
+    this.logger = logger;
+    this._ensureDir();
+  }
+
+  /**
+   * @private
+   */
+  _ensureDir() {
+    if (!fs.existsSync(this.storageDir)) {
+      fs.mkdirSync(this.storageDir, { recursive: true });
+    }
+  }
+
+  /**
+   * Сохранить объект по ключу в файл JSON
+   * @param {string} key 
+   * @param {any} data 
+   */
+  save(key, data) {
+    const filePath = path.join(this.storageDir, `${key}.json`);
+    try {
+      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+      if (this.logger) {
+        this.logger.debug(`MemoryStorage: Saved [${key}]`);
+      }
+    } catch (err) {
+      const error = /** @type {Error} */ (err);
+      if (this.logger) {
+        this.logger.error(`MemoryStorage: Failed to save [${key}]`, { error: error.message });
+      }
+    }
+  }
+
+  /**
+   * Загрузить объект по ключу
+   * @param {string} key 
+   * @param {any} [defaultValue=null] 
+   * @returns {any}
+   */
+  load(key, defaultValue = null) {
+    const filePath = path.join(this.storageDir, `${key}.json`);
+    if (!fs.existsSync(filePath)) return defaultValue;
+
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      return JSON.parse(raw);
+    } catch (err) {
+      const error = /** @type {Error} */ (err);
+      if (this.logger) {
+        this.logger.error(`MemoryStorage: Failed to load [${key}]`, { error: error.message });
+      }
+      return defaultValue;
+    }
+  }
+}
+
+
+
+============================================================
+===== FILE: src/memory/SQLiteMemoryStorage.js =====
+============================================================
+
+/**
+ * @file SQLiteMemoryStorage.js
+ * @description Хранилище на SQLite с WAL-режимом и graceful close
+ */
+
+import Database from 'better-sqlite3';
+import fs from 'fs';
+import path from 'path';
+
+/**
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class SQLiteMemoryStorage {
+  /**
+   * @param {string} [dbDir='./data']
+   * @param {Logger} [logger]
+   */
+  constructor(dbDir = './data', logger = undefined) {
+    this.dbDir = path.resolve(process.cwd(), dbDir);
+    this.logger = logger;
+    this._closed = false;
+    this._ensureDir();
+
+    const dbPath = path.join(this.dbDir, 'bot_memory.db');
+    
+    // Открываем с WAL-режимом для надёжности и производительности
+    this.db = new Database(dbPath);
+    this.db.pragma('journal_mode = WAL');
+    this.db.pragma('synchronous = NORMAL');
+    this.db.pragma('foreign_keys = ON');
+    
+    // Оптимизации производительности
+    this.db.pragma('cache_size = -64000');  // 64MB кэш
+    this.db.pragma('temp_store = MEMORY');  // Временные таблицы в памяти
+    this.db.pragma('mmap_size = 268435456'); // 256MB memory-mapped I/O
+    
+    this._initTables();
+    this._migrateOldJsonFiles();
+    
+    // Кэш prepared statements для производительности
+    /** @type {Map<string, import('better-sqlite3').Statement>} */
+    this._stmtCache = new Map();
+    
+    this.logger?.debug('[SQLite] Database initialized', { path: dbPath });
+  }
+
+  /**
+   * Получение или создание prepared statement
+   * @param {string} sql
+   * @returns {import('better-sqlite3').Statement}
+   * @private
+   */
+  _getStmt(sql) {
+    let stmt = this._stmtCache.get(sql);
+    if (!stmt) {
+      stmt = this.db.prepare(sql);
+      this._stmtCache.set(sql, stmt);
+    }
+    return stmt;
+  }
+
+  /**
+   * @private
+   */
+  _ensureDir() {
+    if (!fs.existsSync(this.dbDir)) {
+      fs.mkdirSync(this.dbDir, { recursive: true });
+    }
+  }
+
+  /**
+   * Инициализация таблиц
+   * @private
+   */
+  _initTables() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        payload_json TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
+      CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
+
+      CREATE TABLE IF NOT EXISTS goals (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        started_at INTEGER,
+        finished_at INTEGER,
+        result_json TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS locations (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        x REAL NOT NULL,
+        y REAL NOT NULL,
+        z REAL NOT NULL,
+        dimension TEXT DEFAULT 'overworld',
+        category TEXT,
+        notes TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_locations_category ON locations(category);
+
+      CREATE TABLE IF NOT EXISTS knowledge (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        text TEXT NOT NULL,
+        tags TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS key_value (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL
+      );
+    `);
+  }
+
+  /**
+   * Миграция старых JSON файлов
+   * @private
+   */
+  _migrateOldJsonFiles() {
+    try {
+      const files = fs.readdirSync(this.dbDir);
+      for (const file of files) {
+        if (file.endsWith('.json') && !file.endsWith('.bak')) {
+          const key = path.basename(file, '.json');
+          const filePath = path.join(this.dbDir, file);
+          
+          try {
+            const raw = fs.readFileSync(filePath, 'utf8');
+            this.save(key, JSON.parse(raw));
+            
+            const bakPath = path.join(this.dbDir, `${file}.bak`);
+            fs.renameSync(filePath, bakPath);
+            this.logger?.info(`[SQLite] Migrated ${file} to database`);
+          } catch (err) {
+            const error = /** @type {Error} */ (err);
+            this.logger?.warn(`[SQLite] Failed to migrate ${file}`, { error: error.message });
+          }
+        }
+      }
+    } catch (err) {
+      const error = /** @type {Error} */ (err);
+      this.logger?.error('[SQLite] Migration error', { error: error.message });
+    }
+  }
+
+  /**
+   * Проверка, что БД открыта
+   * @private
+   */
+  _ensureOpen() {
+    if (this._closed) {
+      throw new Error('Database is closed');
+    }
+  }
+
+  /**
+   * Сохранить данные по ключу
+   * @param {string} key
+   * @param {any} data
+   */
+  save(key, data) {
+    this._ensureOpen();
+    const stmt = this._getStmt(`
+      INSERT INTO key_value (key, value_json) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+    `);
+    stmt.run(key, JSON.stringify(data));
+  }
+
+  /**
+   * Загрузить данные по ключу
+   * @param {string} key
+   * @param {any} [defaultValue=null]
+   * @returns {any}
+   */
+  load(key, defaultValue = null) {
+    this._ensureOpen();
+    const stmt = this._getStmt('SELECT value_json FROM key_value WHERE key = ?');
+    const row = /** @type {{ value_json: string } | undefined} */ (stmt.get(key));
+    if (!row) return defaultValue;
+    
+    try {
+      return JSON.parse(row.value_json);
+    } catch {
+      return defaultValue;
+    }
+  }
+
+  /**
+   * Запись события
+   * @param {string} type
+   * @param {Record<string, any>} payload
+   */
+  logEvent(type, payload = {}) {
+    this._ensureOpen();
+    const stmt = this._getStmt('INSERT INTO events (timestamp, type, payload_json) VALUES (?, ?, ?)');
+    stmt.run(Date.now(), type, JSON.stringify(payload));
+  }
+
+  /**
+   * Получение событий по типу
+   * @param {string} type
+   * @param {number} [limit=50]
+   * @returns {Array<{ id: number, timestamp: number, type: string, payload: Record<string, any> }>}
+   */
+  getEvents(type, limit = 50) {
+    this._ensureOpen();
+    const stmt = this._getStmt('SELECT * FROM events WHERE type = ? ORDER BY id DESC LIMIT ?');
+    const rows = /** @type {Array<{ id: number, timestamp: number, type: string, payload_json: string | null }>} */ (stmt.all(type, limit));
+    return rows.map(row => ({
+      id: row.id,
+      timestamp: row.timestamp,
+      type: row.type,
+      payload: row.payload_json ? JSON.parse(row.payload_json) : {}
+    }));
+  }
+
+  /**
+   * Сохранение локации
+   * @param {{ id: string, name: string, x: number, y: number, z: number, dimension?: string, category?: string, notes?: string }} loc
+   */
+  saveLocation(loc) {
+    this._ensureOpen();
+    const stmt = this._getStmt(`
+      INSERT INTO locations (id, name, x, y, z, dimension, category, notes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name, x = excluded.x, y = excluded.y, z = excluded.z,
+        dimension = excluded.dimension, category = excluded.category, notes = excluded.notes
+    `);
+    stmt.run(loc.id, loc.name, loc.x, loc.y, loc.z, loc.dimension || 'overworld', loc.category || 'general', loc.notes || '');
+  }
+
+  /**
+   * Получение всех локаций
+   * @param {number} [limit=100]
+   */
+  getLocations(limit = 100) {
+    this._ensureOpen();
+    const stmt = this._getStmt('SELECT * FROM locations LIMIT ?');
+    return stmt.all(limit);
+  }
+
+  /**
+   * Graceful close с WAL checkpoint
+   */
+  close() {
+    if (this._closed) return;
+    
+    try {
+      // Очищаем кэш prepared statements
+      this._stmtCache.clear();
+      
+      // WAL checkpoint — фиксация всех изменений
+      this.db.pragma('wal_checkpoint(TRUNCATE)');
+      this.logger?.debug('[SQLite] WAL checkpoint completed');
+      
+      // Закрытие соединения
+      this.db.close();
+      this._closed = true;
+      this.logger?.info('[SQLite] Database closed gracefully');
+    } catch (err) {
+      const error = /** @type {Error} */ (err);
+      this.logger?.error('[SQLite] Error during close', { error: error.message });
+    }
+  }
+
+  /**
+   * Проверка состояния
+   * @returns {boolean}
+   */
+  isClosed() {
+    return this._closed;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/navigation/ElytraFlight.js =====
+============================================================
+
+/**
+ * @file ElytraFlight.js
+ * @description Автоматические полёты на элитрах с управлением фейерверками
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('vec3').Vec3} Vec3
+ */
+
+/**
+ * Состояния полёта
+ */
+const FLIGHT_STATES = Object.freeze({
+  IDLE: 'idle',
+  PREPARING: 'preparing',
+  LAUNCHING: 'launching',
+  GLIDING: 'gliding',
+  BOOSTING: 'boosting',
+  LANDING: 'landing',
+  EMERGENCY: 'emergency'
+});
+
+export class ElytraFlight {
+  /**
+   * @param {Bot} bot
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   * @param {Object} [options]
+   * @param {number} [options.minDurability]
+   * @param {number} [options.emergencyLandingHeight]
+   */
+  constructor(bot, logger = undefined, eventBus = undefined, options = {}) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.minDurability = options.minDurability || 10;
+    this.emergencyLandingHeight = options.emergencyLandingHeight || 20;
+
+    this._state = FLIGHT_STATES.IDLE;
+    this._isFlying = false;
+    this._targetPosition = null;
+    this._flightPath = [];
+  }
+
+  /**
+   * Проверка наличия элитр
+   * @returns {boolean}
+   */
+  hasElytra() {
+    // Проверяем надетые элитры
+    const chestSlot = this.bot.inventory.slots[38]; // Chestplate slot
+    if (chestSlot?.name === 'elytra') return true;
+
+    // Проверяем в инвентаре
+    return this.bot.inventory.items().some(i => i.name === 'elytra');
+  }
+
+  /**
+   * Проверка прочности элитр
+   * @returns {number}
+   */
+  getElytraDurability() {
+    const chestSlot = this.bot.inventory.slots[38];
+    if (chestSlot?.name === 'elytra') {
+      return chestSlot.maxDurability - (chestSlot.durabilityUsed || 0);
+    }
+    return 0;
+  }
+
+  /**
+   * Экипировка элитр
+   * @returns {Promise<boolean>}
+   */
+  async equipElytra() {
+    try {
+      const elytra = this.bot.inventory.items().find(i => i.name === 'elytra');
+      if (!elytra) return false;
+
+      await this.bot.equip(elytra, 'torso');
+      this.logger?.info('[Elytra] Equipped');
+      return true;
+    } catch (err) {
+      this.logger?.warn('[Elytra] Failed to equip', { error: err.message });
+      return false;
+    }
+  }
+
+  /**
+   * Запуск полёта к цели
+   * @param {Vec3|Object} target
+   * @returns {Promise<Object>}
+   */
+  async flyTo(target) {
+    if (this._isFlying) {
+      return { status: 'already_flying' };
+    }
+
+    if (!this.hasElytra()) {
+      return { status: 'no_elytra' };
+    }
+
+    const durability = this.getElytraDurability();
+    if (durability < this.minDurability) {
+      return { status: 'low_durability', durability };
+    }
+
+    this._isFlying = true;
+    this._targetPosition = target;
+    this._state = FLIGHT_STATES.PREPARING;
+
+    this.logger?.info(`[Elytra] Flying to ${target.x}, ${target.y}, ${target.z}`);
+    this.eventBus?.emitEvent('elytra:flight_started', { target });
+
+    try {
+      // Экипируем элитры если не надеты
+      await this.equipElytra();
+
+      // Набираем высоту
+      await this._gainAltitude();
+
+      // Запускаем планирование
+      await this._startGlide();
+
+      // Летим к цели
+      await this._navigateToTarget(target);
+
+      // Приземляемся
+      await this._land();
+
+      this._state = FLIGHT_STATES.IDLE;
+      this.logger?.info('[Elytra] Flight completed');
+      this.eventBus?.emitEvent('elytra:flight_completed', { target });
+
+      return { status: 'completed', target };
+
+    } catch (err) {
+      this.logger?.error('[Elytra] Flight failed', { error: err.message });
+      this._state = FLIGHT_STATES.EMERGENCY;
+      await this._emergencyLand();
+      return { status: 'error', error: err.message };
+    } finally {
+      this._isFlying = false;
+    }
+  }
+
+  /**
+   * Набор высоты для старта
+   * @private
+   */
+  async _gainAltitude() {
+    this._state = FLIGHT_STATES.LAUNCHING;
+    const pos = this.bot.entity?.position;
+    if (!pos) throw new Error('No position');
+
+    // Ищем высокую точку рядом или строим столб
+    const targetHeight = Math.max(pos.y + 30, 100);
+
+    // Прыгаем и используем фейерверк для взлёта
+    const firework = this._findFirework();
+    if (firework) {
+      await this.bot.equip(firework, 'hand');
+    }
+
+    // Прыжок для активации элитр
+    this.bot.setControlState('jump', true);
+    await this._delay(500);
+    this.bot.setControlState('jump', false);
+
+    // Активируем элитры (второй прыжок в воздухе)
+    await this._delay(200);
+    this.bot.setControlState('jump', true);
+    await this._delay(100);
+    this.bot.setControlState('jump', false);
+
+    // Используем фейерверк для набора высоты
+    if (firework) {
+      await this._useFirework();
+    }
+  }
+
+  /**
+   * Начало планирования
+   * @private
+   */
+  async _startGlide() {
+    this._state = FLIGHT_STATES.GLIDING;
+    
+    // Наклоняемся вперёд для планирования
+    const pos = this.bot.entity?.position;
+    if (pos && this._targetPosition) {
+      const yaw = this._calculateYaw(pos, this._targetPosition);
+      const pitch = -0.3; // Небольшой наклон вниз для планирования
+      
+      await this.bot.look(yaw, pitch, true);
+    }
+  }
+
+  /**
+   * Навигация к цели в полёте
+   * @param {Object} target
+   * @private
+   */
+  async _navigateToTarget(target) {
+    const maxIterations = 100;
+    let iterations = 0;
+
+    while (iterations < maxIterations && this._isFlying) {
+      const pos = this.bot.entity?.position;
+      if (!pos) break;
+
+      const distance = Math.sqrt(
+        Math.pow(target.x - pos.x, 2) +
+        Math.pow(target.z - pos.z, 2)
+      );
+
+      // Достигли цели
+      if (distance < 10) {
+        break;
+      }
+
+      // Проверка высоты
+      if (pos.y < this.emergencyLandingHeight) {
+        // Используем фейерверк для набора высоты
+        const firework = this._findFirework();
+        if (firework) {
+          this._state = FLIGHT_STATES.BOOSTING;
+          await this._useFirework();
+        } else {
+          // Нет фейерверков — готовимся к посадке
+          break;
+        }
+      }
+
+      // Корректируем курс
+      const yaw = this._calculateYaw(pos, target);
+      const pitch = this._calculatePitch(pos, target, distance);
+      await this.bot.look(yaw, pitch, true);
+
+      // Проверка прочности
+      if (this.getElytraDurability() < this.minDurability) {
+        this.logger?.warn('[Elytra] Low durability, preparing to land');
+        break;
+      }
+
+      iterations++;
+      await this._delay(100);
+    }
+  }
+
+  /**
+   * Посадка
+   * @private
+   */
+  async _land() {
+    this._state = FLIGHT_STATES.LANDING;
+    
+    // Наклоняемся вниз для снижения
+    const pos = this.bot.entity?.position;
+    if (pos) {
+      await this.bot.look(this.bot.entity.yaw, 0.5, true);
+    }
+
+    // Ждём приземления
+    let attempts = 0;
+    while (attempts < 50) {
+      const currentPos = this.bot.entity?.position;
+      if (!currentPos) break;
+
+      // Проверяем, на земле ли
+      const blockBelow = this.bot.blockAt(currentPos.offset(0, -1, 0));
+      if (blockBelow && blockBelow.name !== 'air') {
+        break;
+      }
+
+      attempts++;
+      await this._delay(200);
+    }
+  }
+
+  /**
+   * Аварийная посадка
+   * @private
+   */
+  async _emergencyLand() {
+    this._state = FLIGHT_STATES.EMERGENCY;
+    this.logger?.warn('[Elytra] Emergency landing!');
+    this.eventBus?.emitEvent('elytra:emergency_landing', {});
+
+    // Резкое снижение
+    await this.bot.look(this.bot.entity?.yaw || 0, 1.0, true);
+    await this._land();
+  }
+
+  /**
+   * Поиск фейерверка в инвентаре
+   * @returns {Object|null}
+   * @private
+   */
+  _findFirework() {
+    return this.bot.inventory.items().find(i => 
+      i.name === 'firework_rocket' || i.name === 'fireworks'
+    );
+  }
+
+  /**
+   * Использование фейерверка
+   * @private
+   */
+  async _useFirework() {
+    try {
+      const firework = this._findFirework();
+      if (!firework) return;
+
+      await this.bot.equip(firework, 'hand');
+      await this.bot.activateItem();
+      await this._delay(100);
+      this.bot.deactivateItem();
+
+      this.logger?.debug('[Elytra] Firework used');
+      this.eventBus?.emitEvent('elytra:boost', {});
+    } catch (err) {
+      this.logger?.debug('[Elytra] Firework failed', { error: err.message });
+    }
+  }
+
+  /**
+   * Расчёт угла yaw к цели
+   * @param {Object} from
+   * @param {Object} to
+   * @returns {number}
+   * @private
+   */
+  _calculateYaw(from, to) {
+    const dx = to.x - from.x;
+    const dz = to.z - from.z;
+    return Math.atan2(-dx, dz);
+  }
+
+  /**
+   * Расчёт угла pitch к цели
+   * @param {Object} from
+   * @param {Object} to
+   * @param {number} distance
+   * @returns {number}
+   * @private
+   */
+  _calculatePitch(from, to, distance) {
+    const dy = to.y - from.y;
+    // Оптимальный угол планирования ~ -10 градусов
+    const optimalGlide = -0.17;
+    
+    if (dy > 0) {
+      // Нужно набрать высоту
+      return Math.max(-0.5, Math.atan2(dy, distance));
+    } else {
+      // Планируем вниз
+      return Math.min(0.3, optimalGlide + Math.atan2(dy, distance) * 0.5);
+    }
+  }
+
+  /**
+   * @param {number} ms
+   * @private
+   */
+  _delay(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  /**
+   * Остановка полёта
+   */
+  stop() {
+    this._isFlying = false;
+    this._state = FLIGHT_STATES.IDLE;
+  }
+
+  /**
+   * Текущий статус
+   * @returns {Object}
+   */
+  getStatus() {
+    return {
+      state: this._state,
+      isFlying: this._isFlying,
+      hasElytra: this.hasElytra(),
+      durability: this.getElytraDurability(),
+      target: this._targetPosition
+    };
+  }
+}
+
+
+============================================================
+===== FILE: src/navigation/NavigationGuard.js =====
+============================================================
+
+/**
+ * @file NavigationGuard.js
+ * @description Обёртка навигации с retry, fallback-копкой и защитой от застревания
+ */
+
+/**
+ * @typedef {import('../navigation/PathfinderAdapter.js').PathfinderAdapter} PathfinderAdapter
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../actions/ActuatorManager.js').ActuatorManager} ActuatorManager
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('vec3').Vec3} Vec3
+ */
+
+export class NavigationGuard {
+  /**
+   * @param {PathfinderAdapter} navigation 
+   * @param {Logger} [logger] 
+   */
+  /**
+   * @param {PathfinderAdapter} navigation
+   * @param {Logger} [logger]
+   * @param {ActuatorManager} [actuator]
+   * @param {EventBus} [eventBus]
+   */
+  constructor(navigation, logger = undefined, actuator = undefined, eventBus = undefined) {
+    this.navigation = navigation;
+    this.logger = logger;
+    /** @type {ActuatorManager|undefined} */
+    this.actuator = actuator;
+    /** @type {EventBus|undefined} */
+    this.eventBus = eventBus;
+    this.maxRetries = 3;
+    this.retryDelayMs = 2000;
+
+    if (this.eventBus) {
+      this.eventBus.onEvent('navigation.stuck', /** @param {any} payload */ async (payload) => {
+        try {
+          if (this.logger) this.logger.warn('NavigationGuard: received navigation.stuck, attempting local recovery');
+          const pos = payload && payload.position;
+          if (pos) {
+            await this._attemptUnstuck(pos);
+          }
+        } catch (e) {
+          const err = /** @type {any} */ (e);
+          if (this.logger) this.logger.error(`NavigationGuard: unstuck handler failed: ${err?.message || err}`);
+        }
+      });
+    }
+  }
+
+  /**
+   * Навигация с retry и обработкой ошибок
+   * @param {{ x: number, y: number, z: number }} pos 
+   * @param {number} [range=1] 
+   * @returns {Promise<boolean>}
+   */
+  async safeGoTo(pos, range = 1) {
+    for (let attempt = 1; attempt <= this.maxRetries; attempt++) {
+      try {
+        await this.navigation.goTo(pos, range);
+        return true;
+        } catch (err) {
+          const error = /** @type {any} */ (err);
+          if (this.logger) {
+            this.logger.warn(`NavigationGuard: Attempt ${attempt}/${this.maxRetries} failed to reach (${pos.x}, ${pos.y}, ${pos.z}): ${error?.message || error}`);
+          }
+
+        if (attempt < this.maxRetries) {
+          // Сброс навигатора перед повторной попыткой
+          this.navigation.stop();
+          // Попытаться расчистить путь у цели
+          try {
+            await this._attemptClearAtTarget(pos);
+          } catch (e) {
+            const err = /** @type {any} */ (e);
+            if (this.logger) this.logger.debug(`NavigationGuard: clear attempt failed: ${err?.message || err}`);
+          }
+          await new Promise(r => setTimeout(r, this.retryDelayMs));
+        }
+      }
+    }
+
+    if (this.logger) {
+      this.logger.error(`NavigationGuard: All ${this.maxRetries} attempts failed for (${pos.x}, ${pos.y}, ${pos.z})`);
+    }
+    return false;
+  }
+
+  /**
+   * Навигация с откатом на XZ-навигацию если 3D-путь не найден
+   * @param {{ x: number, y: number, z: number }} pos 
+   * @param {number} [range=1] 
+   * @returns {Promise<boolean>}
+   */
+  async goToWithFallback(pos, range = 1) {
+    const success = await this.safeGoTo(pos, range);
+    if (success) return true;
+
+    // Fallback: попробовать только XZ без привязки к Y
+    try {
+      if (this.logger) {
+        this.logger.info(`NavigationGuard: Falling back to XZ navigation for (${pos.x}, ${pos.z})`);
+      }
+      await this.navigation.gotoXZ(pos.x, pos.z, range);
+      return true;
+    } catch {
+      // final attempt: try to clear and retry safeGoTo once more
+      try {
+        await this._attemptClearAtTarget(pos);
+        return await this.safeGoTo(pos, range);
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  /** @private */
+  /** @private */
+  /** @private */
+  /** @param {{x:number,y:number,z:number}} pos */
+  async _attemptClearAtTarget(pos) {
+    if (!this.actuator || !this.navigation || !this.navigation.bot) return;
+    const bot = this.navigation.bot;
+    const Vec3 = (await import('vec3')).default;
+    // Ищем ближайший непустой блок в маленьком радиусе вокруг цели
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          const checkVec = /** @type {any} */ ({ x: pos.x + dx, y: pos.y + dy, z: pos.z + dz });
+          const block = bot.blockAt(checkVec);
+          if (block && block.name !== 'air') {
+            if (this.logger) this.logger.info(`NavigationGuard: attempting to dig blocking block ${block.name} at ${JSON.stringify(checkVec)}`);
+            await this.actuator.dig(block);
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  /** @private */
+  /** @private */
+  /** @private */
+  /** @param {{x:number,y:number,z:number}|undefined} pos */
+  async _attemptUnstuck(pos) {
+    // Простая тактика: посмотреть в разные стороны и попробовать выкопать блок под ботом
+    if (!this.actuator || !this.navigation || !this.navigation.bot) return;
+    const bot = this.navigation.bot;
+    try {
+      // Попробовать выкопать блок под ботом
+      const below = bot.blockAt(bot.entity.position.offset(0, -1, 0));
+      if (below && below.name !== 'air') {
+        if (this.logger) this.logger.info('NavigationGuard: digging block under bot to free it');
+        await this.actuator.dig(below);
+        return;
+      }
+
+      // Попробовать выкопать блок перед ботом
+      const forward = bot.blockAt(bot.entity.position.offset(1, 0, 0));
+      if (forward && forward.name !== 'air') {
+        if (this.logger) this.logger.info('NavigationGuard: digging block in front of bot to free it');
+        await this.actuator.dig(forward);
+      }
+    } catch (e) {
+      const err = /** @type {any} */ (e);
+      if (this.logger) this.logger.warn(`NavigationGuard: unstuck attempt failed: ${err?.message || err}`);
+    }
+  }
+}
+
+
+
+============================================================
+===== FILE: src/navigation/PathfinderAdapter.js =====
+============================================================
+
+/**
+ * @file PathfinderAdapter.js
+ * @description Адаптер навигации поверх mineflayer-pathfinder с отключением прыжков на грядках
+ */
+
+import pathfinderPkg from 'mineflayer-pathfinder';
+import { TIMEOUTS } from '../config/constants.js';
+
+const { Movements, goals } = pathfinderPkg;
+const { GoalNear, GoalBlock, GoalXZ } = goals;
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('vec3').Vec3} Vec3
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+export class PathfinderAdapter {
+  /**
+   * @param {Bot} bot 
+   * @param {Logger} [logger] 
+   * @param {EventBus} [eventBus] 
+   */
+  constructor(bot, logger = undefined, eventBus = undefined) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this.isNavigating = false;
+    this._configureMovements();
+  }
+
+  /**
+   * Настраивает правила движения: запрещает прыжки для защиты грядок
+   * @private
+   */
+  _configureMovements() {
+    if (!this.bot || !this.bot.registry) return;
+    const move = new Movements(this.bot);
+    move.canDig = true;
+    move.allowParkour = false;
+    /** @type {any} */ (move).dontAllowJumping = true; // Критично для сохранения farmland
+    this.bot.pathfinder.setMovements(move);
+  }
+
+  /**
+   * Переход к указанной позиции X, Y, Z с заданной погрешностью
+   * @param {number} x 
+   * @param {number} y 
+   * @param {number} z 
+   * @param {number} [range=1] 
+   * @param {number} [timeoutMs] 
+   */
+  async gotoNear(x, y, z, range = 1, timeoutMs = TIMEOUTS.NAVIGATION_TIMEOUT_MS) {
+    this.isNavigating = true;
+    if (this.eventBus) {
+      this.eventBus.emitEvent('navigation.started', { target: { x, y, z }, range });
+    }
+
+    let timer;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        this.stop();
+        reject(new Error(`Navigation timeout (${timeoutMs}ms) reaching (${x}, ${y}, ${z})`));
+      }, timeoutMs);
+    });
+
+    try {
+      const gotoPromise = this.bot.pathfinder.goto(new GoalNear(x, y, z, range));
+      await Promise.race([gotoPromise, timeoutPromise]);
+
+      if (this.eventBus) {
+        this.eventBus.emitEvent('navigation.finished', { target: { x, y, z } });
+      }
+    } catch (err) {
+      const error = /** @type {Error} */ (err);
+      if (this.eventBus) {
+        this.eventBus.emitEvent('navigation.fail', { target: { x, y, z }, reason: error.message });
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      this.isNavigating = false;
+    }
+  }
+
+  /**
+   * Переход к точным координатам блока
+   * @param {number} x 
+   * @param {number} y 
+   * @param {number} z 
+   */
+  async gotoBlock(x, y, z) {
+    return this.gotoNear(x, y, z, 0);
+  }
+
+  /**
+   * Переход к координатам X, Z без учета высоты Y
+   * @param {number} x 
+   * @param {number} z 
+   * @param {number} [range=1] 
+   */
+  async gotoXZ(x, z, range = 1) {
+    this.isNavigating = true;
+    try {
+      await this.bot.pathfinder.goto(new GoalXZ(x, z));
+    } finally {
+      this.isNavigating = false;
+    }
+  }
+
+  /**
+   * Универсальный переход к объекту с координатами { x, y, z }
+   * @param {{ x: number, y: number, z: number }} pos 
+   * @param {number} [range=1] 
+   */
+  async goTo(pos, range = 1) {
+    return this.gotoNear(pos.x, pos.y, pos.z, range);
+  }
+
+  /**
+   * Принудительная остановка навигации
+   */
+  stop() {
+
+    if (this.bot && this.bot.pathfinder) {
+      this.bot.pathfinder.stop();
+    }
+    this.isNavigating = false;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/navigation/StuckDetector.js =====
+============================================================
+
+/**
+ * @file StuckDetector.js
+ * @description Детектор застревания агента при навигации
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('./PathfinderAdapter.js').PathfinderAdapter} PathfinderAdapter
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {Object} StuckDetectorOptions
+ * @property {number} [checkIntervalMs=2000]
+ * @property {number} [stuckThresholdMs=5000]
+ */
+
+export class StuckDetector {
+  /**
+   * @param {Bot} bot 
+   * @param {PathfinderAdapter} adapter 
+   * @param {EventBus} [eventBus] 
+   * @param {Logger} [logger] 
+   * @param {StuckDetectorOptions} [options] 
+   */
+  constructor(bot, adapter, eventBus = undefined, logger = undefined, options = {}) {
+    this.bot = bot;
+    this.adapter = adapter;
+    this.eventBus = eventBus;
+    this.logger = logger;
+    this.checkIntervalMs = options.checkIntervalMs || 2000;
+    this.stuckThresholdMs = options.stuckThresholdMs || 5000;
+
+    /** @type {NodeJS.Timeout | null} */
+    this.timer = null;
+    this.lastPosition = null;
+    this.lastMovedAt = Date.now();
+  }
+
+
+  /**
+   * Запускает фоновый мониторинг
+   */
+  start() {
+    this.stop();
+    this.lastMovedAt = Date.now();
+    this.lastPosition = this.bot.entity ? this.bot.entity.position.clone() : null;
+
+    this.timer = setInterval(() => {
+      if (!this.adapter.isNavigating || !this.bot.entity) return;
+
+      const currentPos = this.bot.entity.position;
+      if (this.lastPosition) {
+        const dist = currentPos.distanceTo(this.lastPosition);
+        if (dist > 0.5) {
+          this.lastMovedAt = Date.now();
+          this.lastPosition = currentPos.clone();
+          return;
+        }
+      } else {
+        this.lastPosition = currentPos.clone();
+      }
+
+      const stuckDuration = Date.now() - this.lastMovedAt;
+      if (stuckDuration >= this.stuckThresholdMs) {
+        if (this.logger) {
+          this.logger.warn(`StuckDetector: Bot stuck for ${stuckDuration}ms. Cancelling navigation.`);
+        }
+        this.adapter.stop();
+        if (this.eventBus) {
+          this.eventBus.emitEvent('navigation.stuck', { position: currentPos, stuckDuration });
+        }
+        this.lastMovedAt = Date.now();
+      }
+    }, this.checkIntervalMs);
+  }
+
+  /**
+   * Останавливает мониторинг
+   */
+  stop() {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+}
+
+
+
+============================================================
+===== FILE: src/perception/ChestIndexer.js =====
+============================================================
+
+/**
+ * @file ChestIndexer.js
+ * @description Индексатор известных сундуков и их содержимого
+ */
+
+/**
+ * @typedef {import('vec3').Vec3} Vec3
+ * @typedef {import('prismarine-item').Item} Item
+ * @typedef {Object} ChestRecord
+ * @property {Vec3} position
+ * @property {Array<{ name: string, count: number }>} items
+ * @property {number} lastSeenAt
+ */
+
+export class ChestIndexer {
+  constructor() {
+    /** @type {Map<string, ChestRecord>} */
+    this.chests = new Map();
+  }
+
+  /**
+   * Ключ позиции
+   * @param {Vec3} pos 
+   * @returns {string}
+   */
+  _getKey(pos) {
+    return `${pos.x}:${pos.y}:${pos.z}`;
+  }
+
+  /**
+   * Индексирует содержимое сундука
+   * @param {Vec3} position 
+   * @param {Item[]} items 
+   */
+  indexChest(position, items) {
+    const key = this._getKey(position);
+    const summary = items.map(item => ({ name: item.name, count: item.count }));
+    this.chests.set(key, {
+      position,
+      items: summary,
+      lastSeenAt: Date.now()
+    });
+  }
+
+  /**
+   * Находит сундук, содержащий предмет
+   * @param {string} itemName 
+   * @returns {ChestRecord | null}
+   */
+  findChestWithItem(itemName) {
+    for (const record of this.chests.values()) {
+      if (record.items.some(i => i.name === itemName && i.count > 0)) {
+        return record;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Список всех сундуков
+   * @returns {ChestRecord[]}
+   */
+  getAllChests() {
+    return Array.from(this.chests.values());
+  }
+}
+
+
+
+============================================================
+===== FILE: src/perception/CropScanner.js =====
+============================================================
+
+/**
+ * @file CropScanner.js
+ * @description Сканер сельскохозяйственных культур с определением зрелости
+ */
+
+import { CROP_CONFIG } from '../config/constants.js';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('prismarine-block').Block} Block
+ */
+
+export class CropScanner {
+  /**
+   * @param {Bot} bot 
+   */
+  constructor(bot) {
+    this.bot = bot;
+    this.cropNames = ['wheat', 'carrots', 'potatoes', 'beetroots', 'nether_wart'];
+  }
+
+  /**
+   * Сканирует область в радиусе на наличие грядок
+   * @param {number} [radius=32] 
+   * @returns {{ mature: Block[], growing: Block[] }}
+   */
+  scan(radius = CROP_CONFIG.SEARCH_RADIUS) {
+    if (!this.bot || !this.bot.registry) {
+      return { mature: [], growing: [] };
+    }
+
+    const cropIds = this.cropNames
+      .map(name => this.bot.registry.blocksByName[name]?.id)
+      .filter((id) => id !== undefined);
+
+    if (cropIds.length === 0) return { mature: [], growing: [] };
+
+    const positions = this.bot.findBlocks({
+      matching: cropIds,
+      maxDistance: radius,
+      count: 100
+    });
+
+    /** @type {Block[]} */
+    const mature = [];
+    /** @type {Block[]} */
+    const growing = [];
+
+    for (const pos of positions) {
+      const block = this.bot.blockAt(pos);
+      if (!block) continue;
+
+      if (this.isMature(block)) {
+        mature.push(block);
+      } else {
+        growing.push(block);
+      }
+    }
+
+    return { mature, growing };
+  }
+
+  /**
+   * Проверяет зрелость блока культуры
+   * @param {Block} block 
+   * @returns {boolean}
+   */
+  isMature(block) {
+    if (!block) return false;
+    const maxAge = block.name === 'beetroots' || block.name === 'nether_wart' ? 3 : 7;
+
+    // Сначала метаданные
+    if (block.metadata >= maxAge) return true;
+
+    // Свойства состояния блоков
+    const blockAny = /** @type {any} */ (block);
+    if (blockAny._properties && blockAny._properties.age !== undefined) {
+      return parseInt(String(blockAny._properties.age), 10) >= maxAge;
+    }
+
+    return false;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/perception/EntityTracker.js =====
+============================================================
+
+/**
+ * @file EntityTracker.js
+ * @description Трекер сущностей рядом с агентом (мобы, игроки, выбитые предметы)
+ */
+
+import mcDataFactory from 'minecraft-data';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('prismarine-entity').Entity} Entity
+ */
+
+export class EntityTracker {
+  /**
+   * @param {Bot} bot 
+   */
+  constructor(bot) {
+    this.bot = bot;
+    this.hostileNames = new Set(['zombie', 'skeleton', 'creeper', 'spider', 'witch', 'enderman', 'phantom', 'drowned', 'husk', 'pillager', 'vindicator', 'evoker', 'ravager', 'blaze', 'ghast', 'slime', 'magma_cube']);
+    this.neutralNames = new Set(['wolf', 'zombie_villager', 'zombified_piglin', 'piglin', 'iron_golem', 'bee', 'cave_spider', 'polar_bear', 'llama', 'panda']);
+    this.passiveNames = new Set(['cow', 'sheep', 'pig', 'chicken', 'rabbit', 'horse', 'donkey', 'mule', 'squid', 'glow_squid', 'turtle', 'strider', 'cat', 'ocelot', 'fox', 'frog', 'armadillo', 'camel', 'sniffer', 'axolotl', 'goat', 'parrot']);
+    this.bossNames = new Set(['ender_dragon', 'wither', 'elder_guardian', 'warden']);
+
+    /** @type {Map<number, Array<import('vec3').Vec3>>} */
+    this.positionHistory = new Map();
+
+    if (this.bot && typeof this.bot.on === 'function') {
+      this.bot.on('physicsTick', () => this._updatePositionHistory());
+    }
+
+  }
+
+  /**
+   * Классифицирует сущность по категориям
+   * @param {Entity} entity 
+   * @returns {'hostile' | 'neutral' | 'passive' | 'player' | 'villager' | 'boss' | 'other'}
+   */
+  classifyEntity(entity) {
+    if (!entity) return 'other';
+    if (entity.type === 'player') return 'player';
+    if (entity.name === 'villager') return 'villager';
+
+    const name = entity.name ? entity.name.toLowerCase() : '';
+    const entityType = /** @type {string} */ (entity.type);
+    if (this.bossNames.has(name)) return 'boss';
+    if (this.hostileNames.has(name) || entityType === 'hostile') return 'hostile';
+    if (this.neutralNames.has(name)) return 'neutral';
+    if (this.passiveNames.has(name) || entityType === 'passive' || entityType === 'animal') return 'passive';
+
+
+    // fallback через minecraft-data
+    if (this.bot?.version) {
+      try {
+        const mcData = mcDataFactory(this.bot.version);
+        const mcEntity = mcData.entitiesByName[name];
+        if (mcEntity) {
+          if (mcEntity.category === 'Hostile' || mcEntity.type === 'hostile') return 'hostile';
+          if (mcEntity.category === 'Passive' || mcEntity.type === 'passive') return 'passive';
+        }
+      } catch (err) {
+        // ignore
+      }
+    }
+
+    return 'other';
+  }
+
+  /**
+   * Обновление истории позиций видимых сущностей
+   * @private
+   */
+  _updatePositionHistory() {
+    if (!this.bot || !this.bot.entities) return;
+
+    for (const entity of Object.values(this.bot.entities)) {
+      if (!entity || !entity.position) continue;
+      const history = this.positionHistory.get(entity.id) || [];
+      history.push(entity.position.clone());
+      if (history.length > 3) {
+        history.shift();
+      }
+      this.positionHistory.set(entity.id, history);
+    }
+  }
+
+  /**
+   * Получение вектора движения сущности на основе последних 3 позиций
+   * @param {number} entityId 
+   */
+  getMovementVector(entityId) {
+    const history = this.positionHistory.get(entityId);
+    if (!history || history.length < 2) {
+      return { x: 0, y: 0, z: 0 };
+    }
+    const last = history[history.length - 1];
+    const prev = history[history.length - 2];
+    return {
+      x: last.x - prev.x,
+      y: last.y - prev.y,
+      z: last.z - prev.z
+    };
+  }
+
+  /**
+   * Возвращает сущности по указанной категории
+   * @param {'hostile' | 'neutral' | 'passive' | 'player' | 'villager' | 'boss'} category 
+   * @param {number} [radius=16] 
+   * @returns {Entity[]}
+   */
+  getEntitiesByCategory(category, radius = 16) {
+    if (!this.bot || !this.bot.entities || !this.bot.entity) return [];
+
+    const myPos = this.bot.entity.position;
+    return Object.values(this.bot.entities).filter((entity) => {
+      if (!entity || !entity.position || entity === this.bot.entity) return false;
+      if (myPos.distanceTo(entity.position) > radius) return false;
+      return this.classifyEntity(entity) === category;
+    });
+  }
+
+  /**
+   * Возвращает список враждебных мобов в радиусе
+   * @param {number} [radius=16] 
+   * @returns {Entity[]}
+   */
+  getHostileEntities(radius = 16) {
+    return this.getEntitiesByCategory('hostile', radius);
+  }
+
+  /**
+   * Возвращает выбитые предметы
+   * @param {number} [radius=16] 
+   * @returns {Entity[]}
+   */
+  getDroppedItems(radius = 16) {
+    if (!this.bot || !this.bot.entities || !this.bot.entity) return [];
+
+    const myPos = this.bot.entity.position;
+    return Object.values(this.bot.entities).filter((entity) => {
+      if (!entity || !entity.position) return false;
+      const isItem = entity.name === 'item' || entity.type === 'object';
+      const distance = myPos.distanceTo(entity.position);
+      return isItem && distance <= radius;
+    });
+  }
+}
+
+
+
+
+============================================================
+===== FILE: src/perception/PerceptionManager.js =====
+============================================================
+
+/**
+ * @file PerceptionManager.js
+ * @description Агрегатор систем восприятия окружающего мира
+ */
+
+import { CropScanner } from './CropScanner.js';
+import { ChestIndexer } from './ChestIndexer.js';
+import { EntityTracker } from './EntityTracker.js';
+import { SpatialGrid } from './SpatialGrid.js';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class PerceptionManager {
+  /**
+   * @param {Bot} bot 
+   * @param {EventBus} [eventBus] 
+   * @param {Logger} [logger] 
+   */
+  constructor(bot, eventBus = undefined, logger = undefined) {
+    this.bot = bot;
+    this.eventBus = eventBus;
+    this.logger = logger;
+
+    this.cropScanner = new CropScanner(bot);
+    this.chestIndexer = new ChestIndexer();
+    this.entityTracker = new EntityTracker(bot);
+    this.spatialGrid = new SpatialGrid(16);
+  }
+
+  /**
+   * Полное обновление картины мира
+   */
+  update() {
+    const crops = this.cropScanner.scan(32);
+    const hostiles = this.entityTracker.getHostileEntities(16);
+    const droppedItems = this.entityTracker.getDroppedItems(16);
+
+    if (this.eventBus) {
+      if (crops.mature.length > 0) {
+        this.eventBus.emitEvent('perception.crops_scanned', { count: crops.mature.length });
+      }
+      if (hostiles.length > 0) {
+        this.eventBus.emitEvent('danger.detected', { hostiles });
+      }
+    }
+
+    return { crops, hostiles, droppedItems };
+  }
+}
+
+
+
+============================================================
+===== FILE: src/perception/SpatialGrid.js =====
+============================================================
+
+/**
+ * @file SpatialGrid.js
+ * @description Сетка пространственной разбивки для быстрого поиска ближайших объектов и блоков
+ */
+
+/**
+ * @typedef {import('vec3').Vec3} Vec3
+ */
+
+export class SpatialGrid {
+  /**
+   * @param {number} [cellSize=16] 
+   */
+  constructor(cellSize = 16) {
+    this.cellSize = cellSize;
+    /** @type {Map<string, Set<any>>} */
+    this.cells = new Map();
+  }
+
+  /**
+   * Ключ ячейки по координатам
+   * @param {number} x 
+   * @param {number} y 
+   * @param {number} z 
+   * @returns {string}
+   */
+  _getKey(x, y, z) {
+    const cx = Math.floor(x / this.cellSize);
+    const cy = Math.floor(y / this.cellSize);
+    const cz = Math.floor(z / this.cellSize);
+    return `${cx}:${cy}:${cz}`;
+  }
+
+  /**
+   * Добавить объект
+   * @param {Vec3} position 
+   * @param {any} item 
+   */
+  insert(position, item) {
+    const key = this._getKey(position.x, position.y, position.z);
+    if (!this.cells.has(key)) {
+      this.cells.set(key, new Set());
+    }
+    const set = this.cells.get(key);
+    if (set) {
+      set.add(item);
+    }
+  }
+
+  /**
+   * Очистить сетку
+   */
+  clear() {
+    this.cells.clear();
+  }
+
+  /**
+   * Найти все объекты в радиусе
+   * @param {Vec3} center 
+   * @param {number} radius 
+   * @returns {any[]}
+   */
+  queryRadius(center, radius) {
+    const results = [];
+    const minCx = Math.floor((center.x - radius) / this.cellSize);
+    const maxCx = Math.floor((center.x + radius) / this.cellSize);
+    const minCy = Math.floor((center.y - radius) / this.cellSize);
+    const maxCy = Math.floor((center.y + radius) / this.cellSize);
+    const minCz = Math.floor((center.z - radius) / this.cellSize);
+    const maxCz = Math.floor((center.z + radius) / this.cellSize);
+
+    for (let cx = minCx; cx <= maxCx; cx++) {
+      for (let cy = minCy; cy <= maxCy; cy++) {
+        for (let cz = minCz; cz <= maxCz; cz++) {
+          const key = `${cx}:${cy}:${cz}`;
+          const cell = this.cells.get(key);
+          if (cell) {
+            for (const item of cell) {
+              results.push(item);
+            }
+          }
+        }
+      }
+    }
+    return results;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/perception/WorldModel.js =====
+============================================================
+
+/**
+ * @file WorldModel.js
+ * @description Единая динамическая модель состояния мира (WorldModel)
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('./CropScanner.js').CropScanner} CropScanner
+ * @typedef {import('./EntityTracker.js').EntityTracker} EntityTracker
+ * @typedef {import('./ChestIndexer.js').ChestIndexer} ChestIndexer
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class WorldModel {
+  /**
+   * @param {Bot} bot 
+   * @param {EntityTracker} entityTracker 
+   * @param {CropScanner} [cropScanner] 
+   * @param {ChestIndexer} [chestIndexer] 
+   * @param {Logger} [logger] 
+   */
+  constructor(bot, entityTracker, cropScanner = undefined, chestIndexer = undefined, logger = undefined) {
+    this.bot = bot;
+    this.entityTracker = entityTracker;
+    this.cropScanner = cropScanner;
+    this.chestIndexer = chestIndexer;
+    this.logger = logger;
+
+    /** @type {Map<string, { name: string, position: { x: number, y: number, z: number } }>} */
+    this.blockCache = new Map();
+    /** @type {Array<any>} */
+    this.knownStructures = [];
+    this.dangerLevel = 0;
+
+    if (this.bot && typeof this.bot.on === 'function') {
+      this.bot.on('blockUpdate', (oldBlock, newBlock) => this._onBlockUpdate(oldBlock, newBlock));
+    }
+  }
+
+  /**
+   * Обработка обновления блока в мире
+   * @private
+   * @param {any} oldBlock 
+   * @param {any} newBlock 
+   */
+  _onBlockUpdate(oldBlock, newBlock) {
+    if (!newBlock || !newBlock.position) return;
+    const key = `${newBlock.position.x},${newBlock.position.y},${newBlock.position.z}`;
+    if (newBlock.name === 'air') {
+      this.blockCache.delete(key);
+    } else {
+      this.blockCache.set(key, {
+        name: newBlock.name,
+        position: { x: newBlock.position.x, y: newBlock.position.y, z: newBlock.position.z }
+      });
+    }
+  }
+
+  /**
+   * Формирование списка видимых сущностей
+   * @private
+   * @param {import('vec3').Vec3} pos 
+   */
+  _getNearbyEntitiesSummary(pos) {
+    const hostile = this.entityTracker ? this.entityTracker.getHostileEntities(16).map(e => ({
+      name: e.name,
+      id: e.id,
+      distance: Math.round(pos.distanceTo(e.position)),
+      position: { x: Math.round(e.position.x), y: Math.round(e.position.y), z: Math.round(e.position.z) }
+    })) : [];
+
+    const passive = this.entityTracker ? this.entityTracker.getEntitiesByCategory('passive', 16).map(e => ({
+      name: e.name,
+      id: e.id,
+      distance: Math.round(pos.distanceTo(e.position))
+    })) : [];
+
+    const player = this.entityTracker ? this.entityTracker.getEntitiesByCategory('player', 32).map(e => ({
+      username: e.username || e.name,
+      distance: Math.round(pos.distanceTo(e.position))
+    })) : [];
+
+    return { hostile, passive, player };
+  }
+
+  /**
+   * Снимок текущего состояния мира (чистый JSON без циклических ссылок)
+   */
+  getSnapshot() {
+    if (!this.bot || !this.bot.entity) {
+      return {
+        position: { x: 0, y: 0, z: 0 },
+        health: 20,
+        food: 20,
+        oxygen: 20,
+        inventory: [],
+        nearbyEntities: { hostile: [], passive: [], player: [] },
+        timeOfDay: 0,
+        isRaining: false,
+        dimension: 'overworld',
+        dangerLevel: this.dangerLevel
+      };
+    }
+
+    const pos = this.bot.entity.position;
+    const items = this.bot.inventory.items().map(item => ({
+      name: item.name,
+      count: item.count
+    }));
+
+    const nearbyEntities = this._getNearbyEntitiesSummary(pos);
+
+    return {
+      position: { x: Math.round(pos.x), y: Math.round(pos.y), z: Math.round(pos.z) },
+      health: this.bot.health ?? 20,
+      food: this.bot.food ?? 20,
+      oxygen: this.bot.oxygenLevel ?? 20,
+      inventory: items,
+      nearbyEntities,
+      timeOfDay: this.bot.time?.timeOfDay ?? 0,
+      isRaining: Boolean(this.bot.isRaining),
+      dimension: this.bot.game?.dimension || 'overworld',
+      dangerLevel: nearbyEntities.hostile.length > 0 ? Math.min(1, nearbyEntities.hostile.length * 0.2) : 0,
+      knownStructures: this.knownStructures
+    };
+  }
+}
+
+
+
+============================================================
+===== FILE: src/reflexes/ReflexManager.js =====
+============================================================
+
+/**
+ * @file ReflexManager.js
+ * @description Рефлекторный слой безопасности (Уровень 1 - Прерывания с высшим приоритетом)
+ */
+
+import { EVENTS, THRESHOLDS } from '../config/constants.js';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class ReflexManager {
+  /**
+   * @param {Bot} bot 
+   * @param {EventBus} eventBus 
+   * @param {Logger} [logger] 
+   */
+  constructor(bot, eventBus, logger = undefined) {
+    this.bot = bot;
+    this.eventBus = eventBus;
+    this.logger = logger;
+    this.enabled = true;
+    this._isInterrupted = false;
+  }
+
+
+  /**
+   * Подключение обработчиков рефлексов
+   */
+  bind() {
+    if (!this.bot) return;
+
+    // Реакция на изменение здоровья
+    this.bot.on('health', () => this.checkHealth());
+
+    // Реакция на тик физики (проверка лавы, удушья, падения)
+    this.bot.on('physicsTick', () => this.checkEnvironment());
+
+    // Высокоприоритетный перехват событий EventBus
+    this.eventBus.onEvent(EVENTS.COMBAT_DAMAGE, (data) => this.handleDamage(data), { priority: 'critical' });
+  }
+
+  /**
+   * Проверка уровня здоровья (HP < threshold -> экстренное прерывание)
+   */
+  checkHealth() {
+    if (!this.enabled || !this.bot) return;
+
+    const health = this.bot.health;
+    if (health !== undefined && health <= THRESHOLDS.CRITICAL_HEALTH_THRESHOLD) {
+      if (this.logger) {
+        this.logger.warn(`CRITICAL REFLEX TRIGGERED: Low Health (${health} HP)`);
+      }
+      this.interrupt('critical_health', { health });
+    }
+  }
+
+  /**
+   * Проверка параметров окружения (удушье, лава, критическая высота)
+   */
+  checkEnvironment() {
+    if (!this.enabled || !this.bot || !this.bot.entity) return;
+
+    // 1. Проверка удушья (кислород)
+    const oxygen = this.bot.oxygenLevel;
+    if (oxygen !== undefined && oxygen <= THRESHOLDS.MIN_OXYGEN_LEVEL) {
+      if (this.logger) {
+        this.logger.warn(`REFLEX TRIGGERED: Drowning detected (Oxygen: ${oxygen})`);
+      }
+      this.bot.setControlState('jump', true); // Экстренное всплытие
+      this.interrupt('drowning', { oxygen });
+    } else if (oxygen > THRESHOLDS.MIN_OXYGEN_LEVEL && this.bot.controlState?.jump) {
+      // Сброс автоматического прыжка после всплытия
+      if ((/** @type {any} */ (this.bot.entity)).isInWater) {
+        this.bot.setControlState('jump', false);
+      }
+    }
+
+
+    // 2. Проверка стояния в лаве / огонь
+    const feetBlock = this.bot.blockAt(this.bot.entity.position);
+    if (feetBlock && (feetBlock.name === 'lava' || feetBlock.name === 'flowing_lava')) {
+      if (this.logger) {
+        this.logger.error('CRITICAL REFLEX TRIGGERED: Standing in LAVA!');
+      }
+      this.interrupt('lava', { position: this.bot.entity.position });
+      this.bot.setControlState('jump', true);
+    }
+  }
+
+
+  /**
+   * Валидация безопасности перемещения в блок
+   * @param {import('vec3').Vec3} targetPos 
+   * @returns {boolean}
+   */
+  isMoveSafe(targetPos) {
+    if (!this.bot) return true;
+
+    const block = this.bot.blockAt(targetPos);
+    if (!block) return true;
+
+    // Опасные блоки
+    if (block.name === 'lava' || block.name === 'flowing_lava' || block.name === 'fire') {
+      return false;
+    }
+
+    // Проверка высоты падения
+    const belowBlock = this.bot.blockAt(targetPos.offset(0, -1, 0));
+    if (!belowBlock || belowBlock.name === 'air') {
+      let fallDistance = 0;
+      for (let y = 1; y <= THRESHOLDS.MAX_SAFE_FALL_HEIGHT + 1; y++) {
+        const checkBlock = this.bot.blockAt(targetPos.offset(0, -y, 0));
+        if (checkBlock && checkBlock.name !== 'air') {
+          if (checkBlock.name === 'water' || checkBlock.name === 'flowing_water') {
+            return true; // Вода смягчает падение
+          }
+          break;
+        }
+        fallDistance++;
+      }
+      if (fallDistance > THRESHOLDS.MAX_SAFE_FALL_HEIGHT) {
+        return false; // Слишком высокое падение
+      }
+    }
+
+    return true;
+  }
+
+  /**
+   * Реакция на урон
+   * @param {Record<string, any>} data 
+   */
+  handleDamage(data) {
+    if (this.bot.health <= THRESHOLDS.CRITICAL_HEALTH_THRESHOLD) {
+      this.interrupt('damage_critical', data);
+    }
+  }
+
+  /**
+   * Прерывание всех текущих действий планировщика и pathfinder
+   * @param {string} reason 
+   * @param {Record<string, any>} [details] 
+   */
+  interrupt(reason, details = {}) {
+    this._isInterrupted = true;
+
+    // Сброс пути pathfinder
+    if (this.bot.pathfinder) {
+      try {
+        this.bot.pathfinder.setGoal(null);
+      } catch (err) {
+        // Игнорируем ошибки при очистке пути
+      }
+    }
+
+    // Извещение шины событий
+    this.eventBus.emitEvent(EVENTS.REFLEX_INTERRUPT, {
+      reason,
+      details,
+      timestamp: Date.now()
+    });
+  }
+
+  resetInterrupt() {
+    this._isInterrupted = false;
+  }
+}
+
+
+
+============================================================
+===== FILE: start.bat =====
+============================================================
+
+@echo off
+chcp 65001 >nul
+title Digital Farmer Bot Launcher
+cd /d "%~dp0"
+
+echo.
+echo  ╔══════════════════════════════════════════════════════════════╗
+echo  ║                                                              ║
+echo  ║   🌾  DIGITAL FARMER BOT                                     ║
+echo  ║                                                              ║
+echo  ╚══════════════════════════════════════════════════════════════╝
+echo.
+
+REM Проверка Node.js
+where node >nul 2>nul
+if %errorlevel% neq 0 (
+    echo  [ОШИБКА] Node.js не найден! Установите Node.js 18+
+    pause
+    exit /b 1
+)
+
+REM Проверка зависимостей
+if not exist "node_modules" (
+    echo  [INFO] Установка зависимостей...
+    call npm install
+    if %errorlevel% neq 0 (
+        echo  [ОШИБКА] Не удалось установить зависимости
+        pause
+        exit /b 1
+    )
+)
+
+REM Запуск лаунчера
+echo  [INFO] Запуск лаунчера...
+echo.
+node launcher.js
+
+if %errorlevel% neq 0 (
+    echo.
+    echo  [ОШИБКА] Лаунчер завершился с ошибкой
+    pause
+)
+
+
+
+============================================================
+===== FILE: start.sh =====
+============================================================
+
+#!/bin/bash
+
+# Digital Farmer Bot Launcher
+# Использование: ./start.sh
+
+cd "$(dirname "$0")"
+
+# Цвета
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+CYAN='\033[0;36m'
+NC='\033[0m' # No Color
+
+echo -e "${CYAN}"
+echo "╔══════════════════════════════════════════════════════════════╗"
+echo "║                                                              ║"
+echo "║   🌾  DIGITAL FARMER BOT                                     ║"
+echo "║                                                              ║"
+echo "╚══════════════════════════════════════════════════════════════╝"
+echo -e "${NC}"
+
+# Проверка Node.js
+if ! command -v node &> /dev/null; then
+    echo -e "${RED}[ОШИБКА] Node.js не найден! Установите Node.js 18+${NC}"
+    exit 1
+fi
+
+# Проверка зависимостей
+if [ ! -d "node_modules" ]; then
+    echo -e "${CYAN}[INFO] Установка зависимостей...${NC}"
+    npm install
+    if [ $? -ne 0 ]; then
+        echo -e "${RED}[ОШИБКА] Не удалось установить зависимости${NC}"
+        exit 1
+    fi
+fi
+
+# Запуск лаунчера
+echo -e "${CYAN}[INFO] Запуск лаунчера...${NC}"
+echo ""
+node launcher.js
+
+if [ $? -ne 0 ]; then
+    echo ""
+    echo -e "${RED}[ОШИБКА] Лаунчер завершился с ошибкой${NC}"
+    exit 1
+fi
+
+
+
+============================================================
+===== FILE: tsconfig.json =====
+============================================================
+
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowJs": true,
+    "checkJs": false,
+    "noEmit": true,
+    "strict": false,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": ["src/**/*", "tests/**/*"]
+}
+
+
+
+============================================================
+===== FILE: vitest.config.js =====
+============================================================
+
+import { defineConfig } from 'vitest/config';
+
+export default defineConfig({
+  test: {
+    globals: true,
+    environment: 'node',
+    include: ['tests/**/*.test.js'],
+    coverage: {
+      provider: 'v8',
+      reporter: ['text', 'json', 'html'],
+      reportsDirectory: './coverage',
+      thresholds: {
+        global: {
+          lines: 80,
+          statements: 80,
+          branches: 80,
+          functions: 80
+        }
+      },
+      exclude: [
+        'node_modules/**',
+        'tests/**',
+        '**/*.config.js',
+        '**/dashboard/public/**',
+        '**/vendor/**'
+      ]
+    },
+    setupFiles: [],
+    testTimeout: 30000,
+    hookTimeout: 10000
+  }
+});
+
+
+
+================================================================================
+END OF GROUP - Total characters: 129,431
+Estimated tokens: ~32,357
+================================================================================

@@ -1,0 +1,2447 @@
+================================================================================
+DIGITAL FARMER PROJECT - GROUP
+Generated: 2026-08-03T16:57:33.830825
+Files in this group: 14
+================================================================================
+
+📁 FILE TREE:
+----------------------------------------
+  src/combat/CombatEngine.js
+  src/combat/DangerDetector.js
+  src/combat/FleeManager.js
+  src/combat/MobFarmMode.js
+  src/combat/WeaponRegistry.js
+  src/features/AutoBuilder.js
+  src/features/AutoCrafter.js
+  src/features/AutoDefense.js
+  src/features/AutoSleep.js
+  src/features/AutoTrader.js
+  src/features/HomeSystem.js
+  src/redstone/RedstoneAutomation.js
+  src/survival/FoodRegistry.js
+  src/survival/SurvivalManager.js
+
+================================================================================
+📄 FILE CONTENTS:
+================================================================================
+
+
+============================================================
+===== FILE: src/combat/CombatEngine.js =====
+============================================================
+
+/**
+ * @file CombatEngine.js
+ * @description Движок боя (PvE + MobFarm + PvP control)
+ */
+
+import { selectBestWeapon, WEAPON_REGISTRY } from './WeaponRegistry.js';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../actions/ActuatorManager.js').ActuatorManager} ActuatorManager
+ * @typedef {import('../navigation/PathfinderAdapter.js').PathfinderAdapter} PathfinderAdapter
+ * @typedef {import('../perception/WorldModel.js').WorldModel} WorldModel
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class CombatEngine {
+  /**
+   * @param {Bot} bot 
+   * @param {ActuatorManager} actuator 
+   * @param {PathfinderAdapter} navigation 
+   * @param {WorldModel} [worldModel] 
+   * @param {Logger} [logger] 
+   * @param {Record<string, any>} [config] 
+   */
+  constructor(bot, actuator, navigation, worldModel = undefined, logger = undefined, config = {}) {
+    this.bot = bot;
+    this.actuator = actuator;
+    this.navigation = navigation;
+    this.worldModel = worldModel;
+    this.logger = logger;
+    this.allowPvP = config.allowPvP ?? false;
+    this.lastAttackTime = 0;
+    this.healthPotionThreshold = config.healthPotionThreshold ?? 10;
+    this._lastHealth = this.bot ? (this.bot.health ?? 20) : 20;
+  }
+
+  /**
+   * Привязать реакции к событиям Mineflayer
+   * @param {import('mineflayer').Bot} bot
+   */
+  bind(bot) {
+    if (!bot) return;
+    this._lastHealth = bot.health ?? this._lastHealth;
+
+    bot.on('health', async () => {
+      try {
+        const current = bot.health ?? 20;
+        if (current < this._lastHealth) {
+          // получили урон: попытаться использовать зелье и экипировать щит
+          if (this.logger) this.logger.info(`CombatEngine: health dropped ${this._lastHealth} -> ${current}`);
+          await this.tryUseHealthPotion();
+          await this.equipShieldIfAvailable();
+
+          // Если есть враждебные сущности на расстоянии >5, попробовать стрелять
+          const hostiles = Object.values(bot.entities).filter(e => e && e.type === 'hostile' && e.position);
+          if (hostiles.length > 0) {
+            const nearest = hostiles.reduce((acc, e) => {
+              const dist = bot.entity.position.distanceTo(e.position);
+              return (!acc || dist < acc.dist) ? { e, dist } : acc;
+            }, null);
+            if (nearest && nearest.dist > 6) {
+              await this.rangedAttack(nearest.e);
+            } else if (nearest) {
+              // близкий враг — пытаться кайтить
+              await this.kiteTarget(nearest.e);
+            }
+          }
+        }
+        this._lastHealth = current;
+      } catch (e) {
+        const err = /** @type {any} */ (e);
+        if (this.logger) this.logger.warn(`CombatEngine: health handler failed: ${err?.message || err}`);
+      }
+    });
+  }
+
+  /**
+   * Проверка возможности вступления в бой
+   * @param {import('prismarine-entity').Entity} target 
+   * @returns {boolean}
+   */
+  shouldEngage(target) {
+    if (!target || !this.bot) return false;
+    if (target.type === 'player' && !this.allowPvP) {
+      if (this.logger) {
+        this.logger.warn(`PvP is disabled! Ignoring player target ${target.username || target.name}`);
+      }
+      return false;
+    }
+
+    if (this.bot.health !== undefined && this.bot.health < 6) {
+      return false; // Низкое здоровье - отступать
+    }
+
+    return true;
+  }
+
+  /**
+   * Экипировка лучшего оружия из инвентаря
+   * @param {import('prismarine-entity').Entity} [target] 
+   */
+  async equipBestWeapon(target = undefined) {
+    if (!this.bot) return;
+    const items = this.bot.inventory.items().map(i => ({ name: i.name, rawItem: i }));
+    const best = selectBestWeapon(items, target?.type);
+
+    if (best) {
+      await this.actuator.equip(best.rawItem, 'hand');
+    }
+  }
+
+  /**
+   * Попробовать экипировать щит в офф-хенд
+   */
+  async equipShieldIfAvailable() {
+    if (!this.bot || !this.actuator) return false;
+    const shield = this.bot.inventory.items().find(i => i.name && i.name.includes('shield'));
+    if (shield) {
+      try {
+        await this.actuator.equip(shield, 'off-hand');
+        return true;
+      } catch (e) {
+        const err = /** @type {any} */ (e);
+        if (this.logger) this.logger.debug(`CombatEngine: failed to equip shield: ${err?.message || err}`);
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Использование лечебной зелья из инвентаря если есть и если HP низкий
+   */
+  async tryUseHealthPotion() {
+    if (!this.bot || !this.actuator) return false;
+    if (this.bot.health > this.healthPotionThreshold) return false;
+
+    const potion = this.bot.inventory.items().find(i => i.name && (i.name.includes('potion') || i.name.includes('splash')));
+    if (!potion) return false;
+
+    try {
+      await this.actuator.equip(potion, 'hand');
+      await this.actuator.consume();
+      if (this.logger) this.logger.info('CombatEngine: consumed health potion');
+      return true;
+    } catch (e) {
+      const err = /** @type {any} */ (e);
+      if (this.logger) this.logger.warn(`CombatEngine: failed to use potion: ${err?.message || err}`);
+      return false;
+    }
+  }
+
+  /**
+   * Простая дальняя атака с луком: экипировать лук, зарядить и выстрелить
+   * @param {import('prismarine-entity').Entity} target
+   */
+  async rangedAttack(target) {
+    if (!this.bot || !target) return;
+    const bowItem = this.bot.inventory.items().find(i => i.name && (i.name.includes('bow') || i.name.includes('crossbow')));
+    const arrow = this.bot.inventory.items().find(i => i.name && i.name.includes('arrow'));
+    if (!bowItem || !arrow) {
+      if (this.logger) this.logger.debug('CombatEngine: no bow or arrows available for ranged attack');
+      return;
+    }
+
+    try {
+      await this.actuator.equip(bowItem, 'hand');
+      await this.actuator.lookAt(target.position);
+      // charge and release
+      this.bot.activateItem();
+      await new Promise(r => setTimeout(r, 700));
+      this.bot.deactivateItem();
+      // slight delay for projectile
+      await new Promise(r => setTimeout(r, 200));
+      if (this.logger) this.logger.debug('CombatEngine: fired ranged shot');
+    } catch (e) {
+      const err = /** @type {any} */ (e);
+      if (this.logger) this.logger.warn(`CombatEngine: ranged attack failed: ${err?.message || err}`);
+    }
+  }
+
+  /**
+   * Одиночная атака с учетом задержки кулдауна 1.9+
+   * @param {import('prismarine-entity').Entity} target 
+   */
+  async attack(target) {
+    if (!this.bot || !this.shouldEngage(target)) return;
+
+    // If health low - attempt to use potion first
+    await this.tryUseHealthPotion();
+
+    await this.equipBestWeapon(target);
+
+    // If held item is a bow/crossbow - do ranged attack
+    const held = this.bot.heldItem;
+    if (held && (held.name.includes('bow') || held.name.includes('crossbow'))) {
+      await this.rangedAttack(target);
+      return;
+    }
+
+    const mainHand = this.bot.heldItem;
+    const reg = /** @type {Record<string, any>} */ (WEAPON_REGISTRY);
+    const weaponStats = mainHand && reg[mainHand.name] ? reg[mainHand.name] : { cooldownMs: 625 };
+
+
+    const now = Date.now();
+    const timeSinceLast = now - this.lastAttackTime;
+
+    if (timeSinceLast < weaponStats.cooldownMs) {
+      const waitMs = weaponStats.cooldownMs - timeSinceLast;
+      await new Promise(resolve => setTimeout(resolve, waitMs));
+    }
+
+    await this.actuator.lookAt(target.position);
+    this.bot.attack(target);
+    this.lastAttackTime = Date.now();
+
+    // If target is very close, ensure shield equipped
+    try {
+      const dist = this.bot.entity.position.distanceTo(target.position);
+      if (dist <= 3) {
+        await this.equipShieldIfAvailable();
+      }
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  /**
+   * Режим кайта (отступление между выстрелами/ударами)
+   * @param {import('prismarine-entity').Entity} target 
+   */
+  async kiteTarget(target) {
+    if (!this.bot || !target) return;
+    const dist = this.bot.entity.position.distanceTo(target.position);
+
+    if (dist < 4) {
+      // Отступить на 3-4 блока назад
+      const vec = this.bot.entity.position.minus(target.position).normalize().scaled(3);
+      const dest = this.bot.entity.position.plus(vec);
+      await this.navigation.goTo(dest);
+    }
+  }
+}
+
+
+
+============================================================
+===== FILE: src/combat/DangerDetector.js =====
+============================================================
+
+/**
+ * @file DangerDetector.js
+ * @description Детектор опасности в окружающей среде (враждебные мобы, лава, падения)
+ */
+
+import { EntityTracker } from '../perception/EntityTracker.js';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class DangerDetector {
+  /**
+   * @param {Bot} bot 
+   * @param {Logger} [logger] 
+   */
+  constructor(bot, logger = undefined) {
+    this.bot = bot;
+    this.logger = logger;
+    this.entityTracker = new EntityTracker(bot);
+  }
+
+  /**
+   * Возвращает нормализованный уровень опасности (от 0.0 до 1.0)
+   * @returns {number}
+   */
+  getDangerLevel() {
+    if (!this.bot || !this.bot.entity) return 0;
+
+    const hostiles = this.entityTracker.getHostileEntities(12);
+    if (hostiles.length === 0) return 0;
+
+    const myPos = this.bot.entity.position;
+    let minDistance = 999;
+    for (const mob of hostiles) {
+      const dist = myPos.distanceTo(mob.position);
+      if (dist < minDistance) {
+        minDistance = dist;
+      }
+    }
+
+    if (minDistance <= 4) return 1.0;
+    if (minDistance <= 8) return 0.7;
+    return 0.3;
+  }
+}
+
+
+
+============================================================
+===== FILE: src/combat/FleeManager.js =====
+============================================================
+
+/**
+ * @file FleeManager.js
+ * @description Управление убеганием/отступлением агента при опасности
+ */
+
+import vec3Pkg from 'vec3';
+
+const Vec3 = /** @type {any} */ (vec3Pkg);
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../navigation/PathfinderAdapter.js').PathfinderAdapter} PathfinderAdapter
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class FleeManager {
+  /**
+   * @param {Bot} bot 
+   * @param {PathfinderAdapter} navigation 
+   * @param {Logger} [logger] 
+   */
+  constructor(bot, navigation, logger = undefined) {
+    this.bot = bot;
+    this.navigation = navigation;
+    this.logger = logger;
+  }
+
+  /**
+   * Запускает отступление в противоположную от угрозы сторону
+   * @param {Vec3} threatPosition 
+   * @param {number} [fleeDistance=16] 
+   */
+  async fleeFrom(threatPosition, fleeDistance = 16) {
+    if (!this.bot || !this.bot.entity) return;
+
+    const myPos = this.bot.entity.position;
+    const direction = myPos.minus(threatPosition).normalize();
+    const targetPos = myPos.plus(direction.scaled(fleeDistance));
+
+    if (this.logger) {
+      this.logger.warn(`FleeManager: Escaping threat to (${targetPos.x.toFixed(1)}, ${targetPos.y.toFixed(1)}, ${targetPos.z.toFixed(1)})`);
+    }
+
+    await this.navigation.gotoXZ(targetPos.x, targetPos.z, 2);
+  }
+}
+
+
+
+============================================================
+===== FILE: src/combat/MobFarmMode.js =====
+============================================================
+
+/**
+ * @file MobFarmMode.js
+ * @description Режим авто-фермы мобов на фиксированной позиции
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('./CombatEngine.js').CombatEngine} CombatEngine
+ * @typedef {import('../navigation/PathfinderAdapter.js').PathfinderAdapter} PathfinderAdapter
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class MobFarmMode {
+  /**
+   * @param {Bot} bot 
+   * @param {CombatEngine} combatEngine 
+   * @param {PathfinderAdapter} navigation 
+   * @param {Logger} [logger] 
+   */
+  constructor(bot, combatEngine, navigation, logger = undefined) {
+    this.bot = bot;
+    this.combatEngine = combatEngine;
+    this.navigation = navigation;
+    this.logger = logger;
+    this.active = false;
+    this.targetPos = null;
+    this.targetItem = null;
+    this.targetCount = 0;
+  }
+
+  /**
+   * Запуск режима фарма мобов на точке
+   * @param {{ x: number, y: number, z: number }} pos 
+   * @param {string} [item] 
+   * @param {number} [count=0] 
+   */
+  async start(pos, item = undefined, count = 0) {
+    this.targetPos = pos;
+    this.targetItem = item || null;
+    this.targetCount = count;
+    this.active = true;
+
+    if (this.logger) {
+      this.logger.info(`Started MobFarmMode at pos (${pos.x}, ${pos.y}, ${pos.z})`);
+    }
+
+    await this.navigation.goTo(pos);
+    this._runLoop();
+  }
+
+  /**
+   * Остановка режима
+   */
+  stop() {
+    this.active = false;
+    if (this.logger) {
+      this.logger.info('Stopped MobFarmMode.');
+    }
+  }
+
+  /**
+   * Цикл фарма
+   * @private
+   */
+  async _runLoop() {
+    while (this.active && this.bot) {
+      try {
+        // Проверка условия остановки по количеству лута
+        if (this.targetItem && this.targetCount > 0) {
+          const currentCount = this.bot.inventory.items()
+            .filter(i => i.name === this.targetItem)
+            .reduce((acc, i) => acc + i.count, 0);
+
+          if (currentCount >= this.targetCount) {
+            if (this.logger) {
+              this.logger.info(`MobFarmMode reached target limit: ${currentCount}/${this.targetCount} ${this.targetItem}`);
+            }
+            this.stop();
+            break;
+          }
+        }
+
+        // Найти моба в радиусе 3.5 блоков
+        const myPos = this.bot.entity.position;
+        const target = Object.values(this.bot.entities).find(e => {
+          if (!e || e === this.bot.entity || !e.position) return false;
+          if (e.type !== 'mob' && e.type !== 'hostile') return false;
+          return myPos.distanceTo(e.position) <= 3.8;
+        });
+
+        if (target) {
+          await this.combatEngine.attack(target);
+        } else {
+          await new Promise(r => setTimeout(r, 500));
+        }
+      } catch (err) {
+        await new Promise(r => setTimeout(r, 1000));
+      }
+    }
+  }
+}
+
+
+
+============================================================
+===== FILE: src/combat/WeaponRegistry.js =====
+============================================================
+
+/**
+ * @file WeaponRegistry.js
+ * @description Таблица приоритетов оружия и боевых характеристик для Minecraft 1.9+
+ */
+
+export const WEAPON_REGISTRY = Object.freeze({
+  netherite_sword: { type: 'sword', damage: 8, attackSpeed: 1.6, cooldownMs: 625, priority: 100 },
+  diamond_sword: { type: 'sword', damage: 7, attackSpeed: 1.6, cooldownMs: 625, priority: 90 },
+  iron_sword: { type: 'sword', damage: 6, attackSpeed: 1.6, cooldownMs: 625, priority: 80 },
+  stone_sword: { type: 'sword', damage: 5, attackSpeed: 1.6, cooldownMs: 625, priority: 70 },
+  wooden_sword: { type: 'sword', damage: 4, attackSpeed: 1.6, cooldownMs: 625, priority: 60 },
+
+  netherite_axe: { type: 'axe', damage: 10, attackSpeed: 1.0, cooldownMs: 1000, priority: 85 },
+  diamond_axe: { type: 'axe', damage: 9, attackSpeed: 1.0, cooldownMs: 1000, priority: 75 },
+  iron_axe: { type: 'axe', damage: 9, attackSpeed: 0.9, cooldownMs: 1111, priority: 65 },
+  stone_axe: { type: 'axe', damage: 9, attackSpeed: 0.8, cooldownMs: 1250, priority: 55 },
+  wooden_axe: { type: 'axe', damage: 7, attackSpeed: 0.8, cooldownMs: 1250, priority: 45 },
+
+  trident: { type: 'trident', damage: 9, attackSpeed: 1.1, cooldownMs: 909, priority: 88 },
+  bow: { type: 'ranged', damage: 6, attackSpeed: 0.5, cooldownMs: 2000, priority: 70 },
+  crossbow: { type: 'ranged', damage: 9, attackSpeed: 0.8, cooldownMs: 1250, priority: 75 }
+});
+
+/**
+ * Выбор наилучшего оружия из списка имеющихся предметов
+ * @param {Array<{ name: string, rawItem: any }>} items 
+ * @param {string} [targetCategory='hostile'] 
+ */
+export function selectBestWeapon(items, targetCategory = 'hostile') {
+  const reg = /** @type {Record<string, any>} */ (WEAPON_REGISTRY);
+  const weapons = items
+    .filter(i => reg[i.name])
+    .map(i => ({ ...i, stats: reg[i.name] }))
+    .sort((a, b) => b.stats.priority - a.stats.priority);
+
+  return weapons.length > 0 ? weapons[0] : null;
+}
+
+
+
+
+============================================================
+===== FILE: src/features/AutoBuilder.js =====
+============================================================
+
+/**
+ * @file AutoBuilder.js
+ * @description Автоматическое строительство — дома, фермы, стены
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+export class AutoBuilder {
+  /**
+   * @param {Bot} bot 
+   * @param {Logger} logger 
+   * @param {EventBus} eventBus 
+   */
+  constructor(bot, logger, eventBus) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    
+    this.isBuilding = false;
+    this.currentBlueprint = null;
+    this.buildQueue = [];
+  }
+
+  /**
+   * Строит простой дом 5x5x4
+   * @param {Object} [centerPos] — центр дома (по умолчанию позиция бота)
+   * @returns {Promise<boolean>}
+   */
+  async buildSimpleHouse(centerPos = null) {
+    if (this.isBuilding) {
+      this.logger.warn('[AutoBuilder] Already building');
+      return false;
+    }
+    
+    const pos = centerPos || this.bot.entity?.position;
+    if (!pos) return false;
+    
+    this.isBuilding = true;
+    this.logger.info('[AutoBuilder] Building simple house...');
+    this.eventBus.emitEvent('build:started', { type: 'house', position: pos });
+    
+    const cx = Math.floor(pos.x);
+    const cy = Math.floor(pos.y);
+    const cz = Math.floor(pos.z);
+    
+    // План дома: стены, пол, крыша, дверь, факелы
+    const blueprint = this._generateHouseBlueprint(cx, cy, cz);
+    
+    try {
+      await this._executeBlueprint(blueprint);
+      this.logger.info('[AutoBuilder] House completed!');
+      this.eventBus.emitEvent('build:completed', { type: 'house' });
+      this.isBuilding = false;
+      return true;
+    } catch (err) {
+      this.logger.error('[AutoBuilder] Build failed', { error: err.message });
+      this.eventBus.emitEvent('build:failed', { error: err.message });
+      this.isBuilding = false;
+      return false;
+    }
+  }
+
+  /**
+   * Генерирует план дома
+   * @param {number} cx 
+   * @param {number} cy 
+   * @param {number} cz 
+   * @returns {Array}
+   * @private
+   */
+  _generateHouseBlueprint(cx, cy, cz) {
+    const blueprint = [];
+    const size = 5;
+    const height = 4;
+    
+    // Пол
+    for (let x = 0; x < size; x++) {
+      for (let z = 0; z < size; z++) {
+        blueprint.push({ x: cx + x - 2, y: cy - 1, z: cz + z - 2, block: 'oak_planks' });
+      }
+    }
+    
+    // Стены
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < size; x++) {
+        for (let z = 0; z < size; z++) {
+          // Только края (стены)
+          if (x === 0 || x === size - 1 || z === 0 || z === size - 1) {
+            // Дверь снизу спереди
+            if (y < 2 && x === 2 && z === 0) continue;
+            blueprint.push({ x: cx + x - 2, y: cy + y, z: cz + z - 2, block: 'oak_planks' });
+          }
+        }
+      }
+    }
+    
+    // Крыша
+    for (let x = 0; x < size; x++) {
+      for (let z = 0; z < size; z++) {
+        blueprint.push({ x: cx + x - 2, y: cy + height, z: cz + z - 2, block: 'oak_planks' });
+      }
+    }
+    
+    // Факелы внутри
+    blueprint.push({ x: cx, y: cy + 1, z: cz, block: 'torch' });
+    
+    return blueprint;
+  }
+
+  /**
+   * Выполняет план строительства
+   * @param {Array} blueprint 
+   * @private
+   */
+  async _executeBlueprint(blueprint) {
+    const pathfinderPkg = await import('mineflayer-pathfinder');
+    const { goals } = pathfinderPkg.default || pathfinderPkg;
+    
+    for (const step of blueprint) {
+      // Проверяем, есть ли блок в инвентаре
+      const item = this.bot.inventory.items().find(i => i.name === step.block);
+      if (!item) {
+        this.logger.warn(`[AutoBuilder] Missing block: ${step.block}`);
+        continue;
+      }
+      
+      // Подходим к позиции
+      const goal = new goals.GoalNear(step.x, step.y, step.z, 3);
+      try {
+        await this.bot.pathfinder.goto(goal);
+      } catch (err) {
+        this.logger.warn(`[AutoBuilder] Cannot reach ${step.x},${step.y},${step.z}`);
+        continue;
+      }
+      
+      // Экипируем блок
+      await this.bot.equip(item, 'hand');
+      
+      // Находим блок под местом установки
+      const referenceBlock = this.bot.blockAt({ x: step.x, y: step.y - 1, z: step.z });
+      if (!referenceBlock) continue;
+      
+      // Ставим блок
+      try {
+        await this.bot.placeBlock(referenceBlock, { x: 0, y: 1, z: 0 });
+        this.logger.info(`[AutoBuilder] Placed ${step.block} at ${step.x},${step.y},${step.z}`);
+      } catch (err) {
+        this.logger.warn(`[AutoBuilder] Failed to place block`, { error: err.message });
+      }
+      
+      // Небольшая задержка между блоками
+      await new Promise(r => setTimeout(r, 200));
+    }
+  }
+
+  /**
+   * Строит стену вокруг территории
+   * @param {number} radius 
+   * @param {string} blockType 
+   * @returns {Promise<boolean>}
+   */
+  async buildWall(radius = 16, blockType = 'cobblestone') {
+    if (this.isBuilding) return false;
+    
+    const pos = this.bot.entity?.position;
+    if (!pos) return false;
+    
+    this.isBuilding = true;
+    this.logger.info(`[AutoBuilder] Building wall (radius: ${radius})...`);
+    
+    const cx = Math.floor(pos.x);
+    const cy = Math.floor(pos.y);
+    const cz = Math.floor(pos.z);
+    
+    const blueprint = [];
+    
+    // Квадратная стена
+    for (let x = -radius; x <= radius; x++) {
+      for (let z = -radius; z <= radius; z++) {
+        // Только края
+        if (Math.abs(x) === radius || Math.abs(z) === radius) {
+          // Высота стены — 3 блока
+          for (let y = 0; y < 3; y++) {
+            blueprint.push({ x: cx + x, y: cy + y, z: cz + z, block: blockType });
+          }
+        }
+      }
+    }
+    
+    try {
+      await this._executeBlueprint(blueprint);
+      this.logger.info('[AutoBuilder] Wall completed!');
+      this.isBuilding = false;
+      return true;
+    } catch (err) {
+      this.logger.error('[AutoBuilder] Wall build failed', { error: err.message });
+      this.isBuilding = false;
+      return false;
+    }
+  }
+
+  /**
+   * Строит ферму (пашня + вода)
+   * @param {number} size 
+   * @returns {Promise<boolean>}
+   */
+  async buildFarm(size = 9) {
+    if (this.isBuilding) return false;
+    
+    const pos = this.bot.entity?.position;
+    if (!pos) return false;
+    
+    this.isBuilding = true;
+    this.logger.info(`[AutoBuilder] Building farm (${size}x${size})...`);
+    
+    const cx = Math.floor(pos.x);
+    const cy = Math.floor(pos.y);
+    const cz = Math.floor(pos.z);
+    
+    const halfSize = Math.floor(size / 2);
+    
+    try {
+      // Вода в центре - обязательный блок для полива грядок
+      const waterCenter = { x: cx, y: cy - 1, z: cz };
+      const waterBlock = this.bot.blockAt(waterCenter);
+      
+      // Если там не вода, ставим источник воды
+      if (!waterBlock || waterBlock.name !== 'water') {
+        const waterBucket = this.bot.inventory.items().find(i => i.name === 'water_bucket');
+        if (waterBucket) {
+          await this.bot.equip(waterBucket, 'hand');
+          // Копаем яму под воду если нужно
+          if (waterBlock && waterBlock.name !== 'air') {
+            await this.bot.dig(waterBlock);
+          }
+          // Ставим воду (активируем блок под позицией центра)
+          const referenceBlock = this.bot.blockAt({ x: cx, y: cy - 2, z: cz });
+          if (referenceBlock) {
+            await this.bot.activateBlock(referenceBlock);
+            this.logger.info('[AutoBuilder] Water source placed at center');
+          }
+        } else {
+          this.logger.warn('[AutoBuilder] No water bucket available for farm center');
+        }
+      }
+      
+      // Мотыжим землю вокруг воды
+      for (let x = -halfSize; x <= halfSize; x++) {
+        for (let z = -halfSize; z <= halfSize; z++) {
+          if (x === 0 && z === 0) continue; // Пропускаем центр (вода)
+          
+          const block = this.bot.blockAt({ x: cx + x, y: cy - 1, z: cz + z });
+          if (block && (block.name === 'dirt' || block.name === 'grass_block')) {
+            // Мотыжим
+            const hoe = this.bot.inventory.items().find(i => i.name.includes('hoe'));
+            if (hoe) {
+              await this.bot.equip(hoe, 'hand');
+              await this.bot.activateBlock(block);
+            }
+          }
+        }
+      }
+      
+      this.logger.info('[AutoBuilder] Farm completed!');
+      this.isBuilding = false;
+      return true;
+    } catch (err) {
+      this.logger.error('[AutoBuilder] Farm build failed', { error: err.message });
+      this.isBuilding = false;
+      return false;
+    }
+  }
+
+  /**
+   * Получает статус строителя
+   * @returns {Object}
+   */
+  getStatus() {
+    return {
+      isBuilding: this.isBuilding,
+      queueLength: this.buildQueue.length
+    };
+  }
+}
+
+
+
+============================================================
+===== FILE: src/features/AutoCrafter.js =====
+============================================================
+
+/**
+ * @file AutoCrafter.js
+ * @description Автоматический крафт предметов
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+export class AutoCrafter {
+  /**
+   * @param {Bot} bot 
+   * @param {Logger} logger 
+   * @param {EventBus} eventBus 
+   */
+  constructor(bot, logger, eventBus) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    
+    this.autoCraftEnabled = false;
+    this.craftQueue = [];
+    this.isCrafting = false;
+  }
+
+  /**
+   * Крафтит предмет по названию
+   * @param {string} itemName — название предмета (например, 'wooden_pickaxe')
+   * @param {number} [count=1] — количество
+   * @returns {Promise<boolean>}
+   */
+  async craftItem(itemName, count = 1) {
+    if (this.isCrafting) {
+      this.craftQueue.push({ itemName, count });
+      this.logger.info(`[AutoCrafter] Queued: ${itemName} x${count}`);
+      return true;
+    }
+    
+    this.isCrafting = true;
+    this.logger.info(`[AutoCrafter] Crafting ${itemName} x${count}...`);
+    
+    try {
+      // Получаем рецепт
+      const mcData = await import('minecraft-data');
+      const data = mcData.default(this.bot.version);
+      const item = data.itemsByName[itemName];
+      
+      if (!item) {
+        this.logger.warn(`[AutoCrafter] Unknown item: ${itemName}`);
+        this.isCrafting = false;
+        return false;
+      }
+      
+      // Ищем рецепт
+      const recipes = this.bot.recipesFor(item.id, null, count, null);
+      if (recipes.length === 0) {
+        this.logger.warn(`[AutoCrafter] No recipe for ${itemName} or missing ingredients`);
+        this.isCrafting = false;
+        return false;
+      }
+      
+      const recipe = recipes[0];
+      
+      // Проверяем, нужен ли верстак
+      if (recipe.requiresTable) {
+        const craftingTable = this._findCraftingTable();
+        if (!craftingTable) {
+          this.logger.warn('[AutoCrafter] Need crafting table');
+          // Пробуем скрафтить верстак
+          if (itemName !== 'crafting_table') {
+            await this.craftItem('crafting_table', 1);
+          }
+          this.isCrafting = false;
+          return false;
+        }
+        
+        // Подходим к верстаку
+        const pathfinderPkg = await import('mineflayer-pathfinder');
+        const { goals } = pathfinderPkg.default || pathfinderPkg;
+        await this.bot.pathfinder.goto(new goals.GoalNear(
+          craftingTable.position.x,
+          craftingTable.position.y,
+          craftingTable.position.z,
+          2
+        ));
+        
+        // Крафтим с верстаком
+        await this.bot.craft(recipe, count, craftingTable);
+      } else {
+        // Крафтим без верстака (2x2)
+        await this.bot.craft(recipe, count, null);
+      }
+      
+      this.logger.info(`[AutoCrafter] Crafted ${itemName} x${count}`);
+      this.eventBus.emitEvent('craft:completed', { item: itemName, count });
+      
+      this.isCrafting = false;
+      this._processQueue();
+      return true;
+      
+    } catch (err) {
+      this.logger.error(`[AutoCrafter] Craft failed: ${itemName}`, { error: err.message });
+      this.eventBus.emitEvent('craft:failed', { item: itemName, error: err.message });
+      this.isCrafting = false;
+      this._processQueue();
+      return false;
+    }
+  }
+
+  /**
+   * Обрабатывает очередь крафта
+   * @private
+   */
+  _processQueue() {
+    if (this.craftQueue.length === 0) return;
+    
+    const next = this.craftQueue.shift();
+    setTimeout(() => this.craftItem(next.itemName, next.count), 500);
+  }
+
+  /**
+   * Находит верстак рядом
+   * @returns {Object|null}
+   * @private
+   */
+  _findCraftingTable() {
+    const pos = this.bot.entity.position;
+    
+    for (let dx = -8; dx <= 8; dx++) {
+      for (let dy = -3; dy <= 3; dy++) {
+        for (let dz = -8; dz <= 8; dz++) {
+          const block = this.bot.blockAt(pos.offset(dx, dy, dz));
+          if (block && block.name === 'crafting_table') {
+            return block;
+          }
+        }
+      }
+    }
+    
+    return null;
+  }
+
+  /**
+   * Крафтит базовый набор инструментов
+   * @returns {Promise<boolean>}
+   */
+  async craftBasicTools() {
+    this.logger.info('[AutoCrafter] Crafting basic tools...');
+    
+    // Порядок крафта: planks → sticks → tools
+    await this.craftItem('oak_planks', 8);
+    await this.craftItem('stick', 8);
+    await this.craftItem('crafting_table', 1);
+    await this.craftItem('wooden_pickaxe', 1);
+    await this.craftItem('wooden_axe', 1);
+    await this.craftItem('wooden_sword', 1);
+    
+    return true;
+  }
+
+  /**
+   * Крафтит каменные инструменты (если есть булыжник)
+   * @returns {Promise<boolean>}
+   */
+  async craftStoneTools() {
+    const cobblestone = this.bot.inventory.items().find(i => i.name === 'cobblestone');
+    if (!cobblestone || cobblestone.count < 9) {
+      this.logger.warn('[AutoCrafter] Not enough cobblestone');
+      return false;
+    }
+    
+    await this.craftItem('stone_pickaxe', 1);
+    await this.craftItem('stone_axe', 1);
+    await this.craftItem('stone_sword', 1);
+    
+    return true;
+  }
+
+  /**
+   * Автоматически улучшает инструменты
+   * @returns {Promise<void>}
+   */
+  async autoUpgradeTools() {
+    const inventory = this.bot.inventory.items();
+    
+    // Проверяем материалы
+    const hasIron = inventory.some(i => i.name === 'iron_ingot' && i.count >= 3);
+    const hasDiamond = inventory.some(i => i.name === 'diamond' && i.count >= 3);
+    const hasCobble = inventory.some(i => i.name === 'cobblestone' && i.count >= 9);
+    
+    // Улучшаем до алмазных
+    if (hasDiamond) {
+      await this.craftItem('diamond_pickaxe', 1);
+      await this.craftItem('diamond_sword', 1);
+      return;
+    }
+    
+    // Улучшаем до железных
+    if (hasIron) {
+      await this.craftItem('iron_pickaxe', 1);
+      await this.craftItem('iron_sword', 1);
+      return;
+    }
+    
+    // Улучшаем до каменных
+    if (hasCobble) {
+      await this.craftStoneTools();
+    }
+  }
+
+  /**
+   * Получает статус крафтера
+   * @returns {Object}
+   */
+  getStatus() {
+    return {
+      isCrafting: this.isCrafting,
+      queueLength: this.craftQueue.length,
+      autoCraftEnabled: this.autoCraftEnabled
+    };
+  }
+}
+
+
+
+============================================================
+===== FILE: src/features/AutoDefense.js =====
+============================================================
+
+/**
+ * @file AutoDefense.js
+ * @description Автоматическая защита — отражает атаки, убегает от опасности
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+export class AutoDefense {
+  /**
+   * @param {Bot} bot 
+   * @param {Logger} logger 
+   * @param {EventBus} eventBus 
+   */
+  constructor(bot, logger, eventBus) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    
+    this.enabled = true;
+    this.pvpEnabled = false; // PvP выключен по умолчанию
+    this.fleeThreshold = 6; // Убегать при HP < 6
+    this.attackRange = 4;
+    this.fleeDistance = 24;
+    
+    this._defenseInterval = null;
+    this._lastAttacker = null;
+    this._isFleeing = false;
+  }
+
+  /**
+   * Включает автозащиту
+   */
+  enable() {
+    if (this.enabled) return;
+    this.enabled = true;
+    this.logger.info('[AutoDefense] Enabled');
+    this._startDefenseLoop();
+  }
+
+  /**
+   * Выключает автозащиту
+   */
+  disable() {
+    this.enabled = false;
+    if (this._defenseInterval) {
+      clearInterval(this._defenseInterval);
+      this._defenseInterval = null;
+    }
+    this.logger.info('[AutoDefense] Disabled');
+  }
+
+  /**
+   * Включает PvP-режим (атаковать игроков)
+   */
+  enablePvP() {
+    this.pvpEnabled = true;
+    this.logger.info('[AutoDefense] PvP mode enabled');
+  }
+
+  /**
+   * Выключает PvP-режим
+   */
+  disablePvP() {
+    this.pvpEnabled = false;
+    this.logger.info('[AutoDefense] PvP mode disabled');
+  }
+
+  /**
+   * Запускает цикл защиты
+   * @private
+   */
+  _startDefenseLoop() {
+    this._defenseInterval = setInterval(async () => {
+      if (!this.enabled || !this.bot?.entity) return;
+      
+      try {
+        await this._checkThreats();
+      } catch (err) {
+        this.logger.error('[AutoDefense] Error', { error: err.message });
+      }
+    }, 500); // Проверка каждые 500мс
+  }
+
+  /**
+   * Проверяет угрозы и реагирует
+   * @private
+   */
+  async _checkThreats() {
+    const health = this.bot.health;
+    const pos = this.bot.entity.position;
+    
+    // Критическое здоровье — убегаем!
+    if (health <= this.fleeThreshold && !this._isFleeing) {
+      await this._flee();
+      return;
+    }
+    
+    // Ищем ближайшую угрозу
+    const threat = this._findNearestThreat();
+    
+    if (threat) {
+      const distance = threat.position.distanceTo(pos);
+      
+      // Если угроза близко — атакуем или убегаем
+      if (distance <= this.attackRange) {
+        if (health > this.fleeThreshold) {
+          await this._attack(threat);
+        } else {
+          await this._flee();
+        }
+      }
+    }
+  }
+
+  /**
+   * Находит ближайшую угрозу
+   * @returns {Object|null}
+   * @private
+   */
+  _findNearestThreat() {
+    const pos = this.bot.entity.position;
+    let nearest = null;
+    let minDist = 16; // Радиус обнаружения
+    
+    for (const entity of Object.values(this.bot.entities)) {
+      // Враждебные мобы
+      if (entity.type === 'hostile') {
+        const dist = entity.position?.distanceTo(pos);
+        if (dist && dist < minDist) {
+          minDist = dist;
+          nearest = entity;
+        }
+      }
+      
+      // Игроки (только если PvP включен)
+      if (this.pvpEnabled && entity.type === 'player' && entity.username !== this.bot.username) {
+        const dist = entity.position?.distanceTo(pos);
+        if (dist && dist < minDist) {
+          minDist = dist;
+          nearest = entity;
+        }
+      }
+    }
+    
+    return nearest;
+  }
+
+  /**
+   * Атакует цель
+   * @param {Object} target 
+   * @private
+   */
+  async _attack(target) {
+    if (this._lastAttacker === target.id) return; // Уже атакуем
+    
+    this._lastAttacker = target.id;
+    this.logger.info(`[AutoDefense] Attacking ${target.name || target.username}`);
+    
+    this.eventBus.emitEvent('defense:attack', {
+      target: target.name || target.username,
+      distance: target.position.distanceTo(this.bot.entity.position)
+    });
+    
+    // Экипируем лучшее оружие
+    await this._equipBestWeapon();
+    
+    // Атакуем
+    this.bot.attack(target);
+    
+    // Сбрасываем через 2 секунды
+    setTimeout(() => {
+      this._lastAttacker = null;
+    }, 2000);
+  }
+
+  /**
+   * Убегает от опасности
+   * @private
+   */
+  async _flee() {
+    if (this._isFleeing) return;
+    
+    this._isFleeing = true;
+    this.logger.warn('[AutoDefense] Fleeing from danger!');
+    
+    this.eventBus.emitEvent('defense:flee', { health: this.bot.health });
+    
+    // Находим безопасное направление (противоположное от угрозы)
+    const threat = this._findNearestThreat();
+    if (threat) {
+      const pos = this.bot.entity.position;
+      const threatPos = threat.position;
+      
+      // Вектор от угрозы
+      const dx = pos.x - threatPos.x;
+      const dz = pos.z - threatPos.z;
+      
+      // Нормализуем и умножаем на дистанцию
+      const len = Math.sqrt(dx * dx + dz * dz) || 1;
+      const fleeX = pos.x + (dx / len) * this.fleeDistance;
+      const fleeZ = pos.z + (dz / len) * this.fleeDistance;
+      
+      // Бежим!
+      const pathfinderPkg = await import('mineflayer-pathfinder');
+      const { goals } = pathfinderPkg.default || pathfinderPkg;
+      const goal = new goals.GoalNear(fleeX, pos.y, fleeZ, 2);
+      
+      try {
+        await this.bot.pathfinder.goto(goal);
+      } catch (err) {
+        this.logger.warn('[AutoDefense] Flee failed', { error: err.message });
+      }
+    }
+    
+    this._isFleeing = false;
+  }
+
+  /**
+   * Экипирует лучшее оружие из инвентаря
+   * @private
+   */
+  async _equipBestWeapon() {
+    const weapons = ['netherite_sword', 'diamond_sword', 'iron_sword', 'stone_sword', 'wooden_sword',
+                     'netherite_axe', 'diamond_axe', 'iron_axe', 'stone_axe', 'wooden_axe'];
+    
+    for (const weaponName of weapons) {
+      const weapon = this.bot.inventory.items().find(i => i.name === weaponName);
+      if (weapon) {
+        try {
+          await this.bot.equip(weapon, 'hand');
+          return;
+        } catch (err) {
+          // Игнорируем ошибки экипировки
+        }
+      }
+    }
+  }
+
+  /**
+   * Получает статус защиты
+   * @returns {Object}
+   */
+  getStatus() {
+    return {
+      enabled: this.enabled,
+      pvpEnabled: this.pvpEnabled,
+      isFleeing: this._isFleeing,
+      health: this.bot.health,
+      fleeThreshold: this.fleeThreshold
+    };
+  }
+}
+
+
+
+============================================================
+===== FILE: src/features/AutoSleep.js =====
+============================================================
+
+/**
+ * @file AutoSleep.js
+ * @description Автоматический сон — бот спит ночью, чтобы пропустить её
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+export class AutoSleep {
+  /**
+   * @param {Bot} bot 
+   * @param {Logger} logger 
+   * @param {EventBus} eventBus 
+   */
+  constructor(bot, logger, eventBus) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    
+    this.enabled = true;
+    this.isSleeping = false;
+    this.bedPosition = null;
+    this._checkInterval = null;
+  }
+
+  /**
+   * Включает автосон
+   */
+  enable() {
+    if (this.enabled) return;
+    this.enabled = true;
+    this.logger.info('[AutoSleep] Enabled');
+    this._startCheckLoop();
+  }
+
+  /**
+   * Выключает автосон
+   */
+  disable() {
+    this.enabled = false;
+    if (this._checkInterval) {
+      clearInterval(this._checkInterval);
+      this._checkInterval = null;
+    }
+    this.logger.info('[AutoSleep] Disabled');
+  }
+
+  /**
+   * Запускает цикл проверки времени
+   * @private
+   */
+  _startCheckLoop() {
+    this._checkInterval = setInterval(async () => {
+      if (!this.enabled || !this.bot?.entity) return;
+      
+      try {
+        await this._checkAndSleep();
+      } catch (err) {
+        this.logger.error('[AutoSleep] Error', { error: err.message });
+      }
+    }, 5000); // Проверка каждые 5 секунд
+  }
+
+  /**
+   * Проверяет время и ложится спать если ночь
+   * @private
+   */
+  async _checkAndSleep() {
+    if (this.isSleeping) return;
+    
+    const timeOfDay = this.bot.time?.timeOfDay || 0;
+    const isNight = timeOfDay >= 13000 && timeOfDay <= 23000;
+    
+    if (isNight) {
+      this.logger.info('[AutoSleep] Night detected, going to sleep...');
+      await this.goToSleep();
+    }
+  }
+
+  /**
+   * Ложится спать
+   * @returns {Promise<boolean>}
+   */
+  async goToSleep() {
+    if (this.isSleeping) return true;
+    
+    // Ищем кровать
+    const bed = this._findBed();
+    if (!bed) {
+      this.logger.warn('[AutoSleep] No bed found nearby');
+      return false;
+    }
+    
+    this.bedPosition = bed.position;
+    this.logger.info(`[AutoSleep] Found bed at ${bed.position.x}, ${bed.position.y}, ${bed.position.z}`);
+    
+    try {
+      // Подходим к кровати
+      const pathfinderPkg = await import('mineflayer-pathfinder');
+      const { goals } = pathfinderPkg.default || pathfinderPkg;
+      await this.bot.pathfinder.goto(new goals.GoalNear(
+        bed.position.x,
+        bed.position.y,
+        bed.position.z,
+        2
+      ));
+      
+      // Ложимся спать
+      await this.bot.sleep(bed);
+      this.isSleeping = true;
+      
+      this.logger.info('[AutoSleep] Sleeping...');
+      this.eventBus.emitEvent('sleep:started', { position: bed.position });
+      
+      // Ждём пробуждения
+      this.bot.once('wake', () => {
+        this.isSleeping = false;
+        this.logger.info('[AutoSleep] Woke up');
+        this.eventBus.emitEvent('sleep:ended', {});
+      });
+      
+      return true;
+      
+    } catch (err) {
+      this.logger.error('[AutoSleep] Failed to sleep', { error: err.message });
+      this.isSleeping = false;
+      return false;
+    }
+  }
+
+  /**
+   * Просыпается
+   */
+  async wakeUp() {
+    if (!this.isSleeping) return;
+    
+    try {
+      await this.bot.wake();
+      this.isSleeping = false;
+      this.logger.info('[AutoSleep] Woke up manually');
+    } catch (err) {
+      this.logger.warn('[AutoSleep] Failed to wake up', { error: err.message });
+    }
+  }
+
+  /**
+   * Находит кровать рядом
+   * @returns {Object|null}
+   * @private
+   */
+  _findBed() {
+    const pos = this.bot.entity.position;
+    const searchRadius = 16;
+    
+    for (let dx = -searchRadius; dx <= searchRadius; dx++) {
+      for (let dy = -3; dy <= 3; dy++) {
+        for (let dz = -searchRadius; dz <= searchRadius; dz++) {
+          const block = this.bot.blockAt(pos.offset(dx, dy, dz));
+          if (block && block.name.includes('bed') && !block.name.includes('bedrock')) {
+            return block;
+          }
+        }
+      }
+    }
+    
+    return null;
+  }
+
+  /**
+   * Ставит кровать (если есть в инвентаре)
+   * @returns {Promise<boolean>}
+   */
+  async placeBed() {
+    const bed = this.bot.inventory.items().find(i => i.name.includes('bed') && !i.name.includes('bedrock'));
+    if (!bed) {
+      this.logger.warn('[AutoSleep] No bed in inventory');
+      return false;
+    }
+    
+    const pos = this.bot.entity.position;
+    const referenceBlock = this.bot.blockAt(pos.offset(0, -1, 0));
+    
+    if (!referenceBlock) return false;
+    
+    try {
+      await this.bot.equip(bed, 'hand');
+      await this.bot.placeBlock(referenceBlock, { x: 0, y: 1, z: 0 });
+      this.logger.info('[AutoSleep] Bed placed');
+      return true;
+    } catch (err) {
+      this.logger.error('[AutoSleep] Failed to place bed', { error: err.message });
+      return false;
+    }
+  }
+
+  /**
+   * Получает статус
+   * @returns {Object}
+   */
+  getStatus() {
+    return {
+      enabled: this.enabled,
+      isSleeping: this.isSleeping,
+      bedPosition: this.bedPosition,
+      timeOfDay: this.bot.time?.timeOfDay || 0,
+      isNight: (this.bot.time?.timeOfDay || 0) >= 13000
+    };
+  }
+}
+
+
+
+============================================================
+===== FILE: src/features/AutoTrader.js =====
+============================================================
+
+/**
+ * @file AutoTrader.js
+ * @description Автоматическая торговля с жителями деревни
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+export class AutoTrader {
+  /**
+   * @param {Bot} bot 
+   * @param {Logger} logger 
+   * @param {EventBus} eventBus 
+   */
+  constructor(bot, logger, eventBus) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    
+    this.enabled = false;
+    this.tradeInterval = null;
+    this.tradeRadius = 32;
+    this.maxTradesPerVillager = 3;
+    this.tradedVillagers = new Map(); // villagerId -> tradeCount
+  }
+
+  /**
+   * Включает автоторговлю
+   */
+  enable() {
+    if (this.enabled) return;
+    this.enabled = true;
+    this.logger.info('[AutoTrader] Enabled');
+    this._startTrading();
+  }
+
+  /**
+   * Выключает автоторговлю
+   */
+  disable() {
+    this.enabled = false;
+    if (this.tradeInterval) {
+      clearInterval(this.tradeInterval);
+      this.tradeInterval = null;
+    }
+    this.logger.info('[AutoTrader] Disabled');
+  }
+
+  /**
+   * Запускает цикл торговли
+   * @private
+   */
+  _startTrading() {
+    this.tradeInterval = setInterval(async () => {
+      if (!this.enabled || !this.bot?.entity) return;
+      
+      try {
+        await this._findAndTrade();
+      } catch (err) {
+        this.logger.error('[AutoTrader] Trade error', { error: err.message });
+      }
+    }, 10000); // Каждые 10 секунд
+  }
+
+  /**
+   * Ищет жителей и торгует с ними
+   * @private
+   */
+  async _findAndTrade() {
+    const villager = this._findNearestVillager();
+    if (!villager) return;
+    
+    // Проверяем лимит сделок
+    const tradedCount = this.tradedVillagers.get(villager.id) || 0;
+    if (tradedCount >= this.maxTradesPerVillager) return;
+    
+    this.logger.info(`[AutoTrader] Found villager at ${villager.position}`);
+    
+    // Подходим к жителю
+    const pathfinderPkg = await import('mineflayer-pathfinder');
+    const { goals } = pathfinderPkg.default || pathfinderPkg;
+    const goal = new goals.GoalNear(villager.position.x, villager.position.y, villager.position.z, 2);
+    
+    try {
+      await this.bot.pathfinder.goto(goal);
+      
+      // Открываем торговлю
+      const tradeWindow = await this.bot.openVillager(villager);
+      
+      // Ищем выгодные сделки
+      const trades = tradeWindow.trades;
+      for (let i = 0; i < trades.length; i++) {
+        const trade = trades[i];
+        
+        // Проверяем, есть ли у нас нужные предметы
+        if (this._canTrade(trade)) {
+          this.logger.info(`[AutoTrader] Trading: ${this._getTradeDescription(trade)}`);
+          
+          await this.bot.trade(tradeWindow, i);
+          this.tradedVillagers.set(villager.id, tradedCount + 1);
+          
+          this.eventBus.emitEvent('trade:completed', {
+            villager: villager.id,
+            trade: this._getTradeDescription(trade)
+          });
+          
+          break; // Одна сделка за раз
+        }
+      }
+      
+      tradeWindow.close();
+      
+    } catch (err) {
+      this.logger.warn('[AutoTrader] Trade failed', { error: err.message });
+    }
+  }
+
+  /**
+   * Находит ближайшего жителя
+   * @returns {Object|null}
+   * @private
+   */
+  _findNearestVillager() {
+    const pos = this.bot.entity.position;
+    let nearest = null;
+    let minDist = this.tradeRadius;
+    
+    for (const entity of Object.values(this.bot.entities)) {
+      if (entity.name !== 'villager' && entity.name !== 'wandering_trader') continue;
+      
+      const dist = entity.position?.distanceTo(pos);
+      if (dist && dist < minDist) {
+        minDist = dist;
+        nearest = entity;
+      }
+    }
+    
+    return nearest;
+  }
+
+  /**
+   * Проверяет, можем ли мы совершить сделку
+   * @param {Object} trade 
+   * @returns {boolean}
+   * @private
+   */
+  _canTrade(trade) {
+    if (!trade.inputItem1) return false;
+    
+    const item1 = this.bot.inventory.items().find(i => i.name === trade.inputItem1.name);
+    if (!item1 || item1.count < trade.inputItem1.count) return false;
+    
+    if (trade.inputItem2) {
+      const item2 = this.bot.inventory.items().find(i => i.name === trade.inputItem2.name);
+      if (!item2 || item2.count < trade.inputItem2.count) return false;
+    }
+    
+    return true;
+  }
+
+  /**
+   * Формирует описание сделки
+   * @param {Object} trade 
+   * @returns {string}
+   * @private
+   */
+  _getTradeDescription(trade) {
+    const input1 = `${trade.inputItem1.count}x ${trade.inputItem1.name}`;
+    const input2 = trade.inputItem2 ? ` + ${trade.inputItem2.count}x ${trade.inputItem2.name}` : '';
+    const output = `${trade.outputItem.count}x ${trade.outputItem.name}`;
+    return `${input1}${input2} → ${output}`;
+  }
+
+  /**
+   * Получает статистику торговли
+   * @returns {Object}
+   */
+  getStats() {
+    return {
+      enabled: this.enabled,
+      villagersTraded: this.tradedVillagers.size,
+      totalTrades: Array.from(this.tradedVillagers.values()).reduce((a, b) => a + b, 0)
+    };
+  }
+}
+
+
+
+============================================================
+===== FILE: src/features/HomeSystem.js =====
+============================================================
+
+/**
+ * @file HomeSystem.js
+ * @description Система умного дома — бот запоминает дом, возвращается, защищает
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ */
+
+export class HomeSystem {
+  /**
+   * @param {Bot} bot 
+   * @param {Logger} logger 
+   * @param {EventBus} eventBus 
+   */
+  constructor(bot, logger, eventBus) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    
+    this.homePosition = null;
+    this.homeRadius = 32; // Радиус защиты дома
+    this.chestPositions = [];
+    this.bedPosition = null;
+    this.farmPositions = [];
+    
+    this._autoReturnEnabled = true;
+    this._guardEnabled = false;
+  }
+
+  /**
+   * Устанавливает текущую позицию как дом
+   */
+  setHome() {
+    const pos = this.bot.entity?.position;
+    if (!pos) return false;
+    
+    this.homePosition = {
+      x: Math.floor(pos.x),
+      y: Math.floor(pos.y),
+      z: Math.floor(pos.z)
+    };
+    
+    this.logger.info(`[Home] Home set at ${this.homePosition.x}, ${this.homePosition.y}, ${this.homePosition.z}`);
+    this.eventBus.emitEvent('home:set', this.homePosition);
+    
+    // Автоматически сканируем территорию
+    this._scanHomeArea();
+    
+    return true;
+  }
+
+  /**
+   * Сканирует территорию дома — находит сундуки, кровати, фермы
+   * @private
+   */
+  _scanHomeArea() {
+    if (!this.homePosition) return;
+    
+    const { x, y, z } = this.homePosition;
+    const radius = this.homeRadius;
+    
+    this.chestPositions = [];
+    this.farmPositions = [];
+    
+    // Сканируем блоки в радиусе
+    for (let dx = -radius; dx <= radius; dx += 2) {
+      for (let dy = -5; dy <= 5; dy++) {
+        for (let dz = -radius; dz <= radius; dz += 2) {
+          const block = this.bot.blockAt(this.bot.entity.position.offset(dx, dy, dz));
+          if (!block) continue;
+          
+          // Сундуки
+          if (block.name === 'chest' || block.name === 'barrel') {
+            this.chestPositions.push({ x: block.position.x, y: block.position.y, z: block.position.z });
+          }
+          
+          // Кровати
+          if (block.name.includes('bed')) {
+            this.bedPosition = { x: block.position.x, y: block.position.y, z: block.position.z };
+          }
+          
+          // Фермы (пашня)
+          if (block.name === 'farmland') {
+            this.farmPositions.push({ x: block.position.x, y: block.position.y, z: block.position.z });
+          }
+        }
+      }
+    }
+    
+    this.logger.info(`[Home] Scanned: ${this.chestPositions.length} chests, ${this.farmPositions.length} farmland, bed: ${this.bedPosition ? 'yes' : 'no'}`);
+  }
+
+  /**
+   * Возвращается домой
+   * @returns {Promise<boolean>}
+   */
+  async goHome() {
+    if (!this.homePosition) {
+      this.logger.warn('[Home] No home position set');
+      return false;
+    }
+    
+    this.logger.info('[Home] Returning home...');
+    this.eventBus.emitEvent('home:returning', this.homePosition);
+    
+    // Используем pathfinder для возврата (динамический импорт для ESM)
+    const pathfinderPkg = await import('mineflayer-pathfinder');
+    const { goals } = pathfinderPkg.default || pathfinderPkg;
+    const goal = new goals.GoalBlock(this.homePosition.x, this.homePosition.y, this.homePosition.z);
+    
+    try {
+      await this.bot.pathfinder.goto(goal);
+      this.logger.info('[Home] Arrived home');
+      this.eventBus.emitEvent('home:arrived', this.homePosition);
+      return true;
+    } catch (err) {
+      this.logger.error('[Home] Failed to return home', { error: err.message });
+      return false;
+    }
+  }
+
+  /**
+   * Проверяет, находится ли бот дома
+   * @returns {boolean}
+   */
+  isAtHome() {
+    if (!this.homePosition || !this.bot.entity) return false;
+    
+    const pos = this.bot.entity.position;
+    const distance = Math.sqrt(
+      Math.pow(pos.x - this.homePosition.x, 2) +
+      Math.pow(pos.z - this.homePosition.z, 2)
+    );
+    
+    return distance <= this.homeRadius;
+  }
+
+  /**
+   * Включает режим охраны дома
+   */
+  enableGuard() {
+    this._guardEnabled = true;
+    this.logger.info('[Home] Guard mode enabled');
+    this._startGuardLoop();
+  }
+
+  /**
+   * Выключает режим охраны
+   */
+  disableGuard() {
+    this._guardEnabled = false;
+    this.logger.info('[Home] Guard mode disabled');
+  }
+
+  /**
+   * Цикл охраны — атакует враждебных мобов рядом с домом
+   * @private
+   */
+  _startGuardLoop() {
+    if (!this._guardEnabled) return;
+    
+    setInterval(() => {
+      if (!this._guardEnabled || !this.homePosition) return;
+      
+      // Ищем враждебных мобов рядом с домом
+      for (const entity of Object.values(this.bot.entities)) {
+        if (entity.type !== 'hostile') continue;
+        
+        const distance = entity.position?.distanceTo(this.bot.entity.position);
+        if (distance && distance < this.homeRadius) {
+          this.logger.info(`[Home] Guard: attacking ${entity.name}`);
+          this.eventBus.emitEvent('home:threat', { entity: entity.name, distance });
+          
+          // Атакуем
+          this.bot.attack(entity);
+          break;
+        }
+      }
+    }, 2000);
+  }
+
+  /**
+   * Получает ближайший сундук
+   * @returns {Object|null}
+   */
+  getNearestChest() {
+    if (this.chestPositions.length === 0) return null;
+    
+    const pos = this.bot.entity?.position;
+    if (!pos) return this.chestPositions[0];
+    
+    let nearest = null;
+    let minDist = Infinity;
+    
+    for (const chest of this.chestPositions) {
+      const dist = Math.sqrt(
+        Math.pow(pos.x - chest.x, 2) +
+        Math.pow(pos.z - chest.z, 2)
+      );
+      if (dist < minDist) {
+        minDist = dist;
+        nearest = chest;
+      }
+    }
+    
+    return nearest;
+  }
+
+  /**
+   * Получает статус дома
+   * @returns {Object}
+   */
+  getStatus() {
+    return {
+      hasHome: !!this.homePosition,
+      position: this.homePosition,
+      chests: this.chestPositions.length,
+      farms: this.farmPositions.length,
+      hasBed: !!this.bedPosition,
+      isAtHome: this.isAtHome(),
+      guardEnabled: this._guardEnabled
+    };
+  }
+}
+
+
+
+============================================================
+===== FILE: src/redstone/RedstoneAutomation.js =====
+============================================================
+
+/**
+ * @file RedstoneAutomation.js
+ * @description Строительство редстоун-механизмов и автоматических ферм
+ */
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('vec3').Vec3} Vec3
+ */
+
+/**
+ * Шаблоны редстоун-механизмов
+ */
+const MECHANISM_TEMPLATES = Object.freeze({
+  // Простая автоматическая ферма тростника
+  sugarcane_farm: {
+    name: 'Sugarcane Farm',
+    materials: {
+      dirt: 8, sugar_cane: 4, piston: 4, observer: 4,
+      redstone: 8, hopper: 2, chest: 1, water_bucket: 1
+    },
+    size: { x: 5, y: 3, z: 5 },
+    layers: [
+      // Y=0: Основание
+      [
+        'DDDDD',
+        'DWWWD',
+        'DWWWD',
+        'DWWWD',
+        'DDDDD'
+      ],
+      // Y=1: Поршни и наблюдатели
+      [
+        'OOOOO',
+        'OP PO',
+        'O P O',
+        'OP PO',
+        'OOOOO'
+      ],
+      // Y=2: Редстоун
+      [
+        'RRRRR',
+        'R   R',
+        'R   R',
+        'R   R',
+        'RRRRR'
+      ]
+    ]
+  },
+
+  // Автоматическая печка
+  auto_furnace: {
+    name: 'Auto Furnace',
+    materials: {
+      furnace: 1, hopper: 3, chest: 2, comparator: 1, redstone_torch: 1
+    },
+    size: { x: 3, y: 3, z: 3 },
+    layers: [
+      ['CCC', 'CFC', 'CCC'],
+      [' H ', 'H H', ' H '],
+      [' C ', ' C ', ' C ']
+    ]
+  },
+
+  // Простая дверь с кнопкой
+  piston_door: {
+    name: 'Piston Door 2x2',
+    materials: {
+      sticky_piston: 4, redstone: 6, redstone_torch: 2,
+      stone: 8, stone_button: 2
+    },
+    size: { x: 4, y: 4, z: 2 },
+    layers: [
+      ['SSSS', 'SPPS', 'SPPS', 'SSSS'],
+      ['RTTR', 'R  R', 'R  R', 'RTTR']
+    ]
+  }
+});
+
+export class RedstoneAutomation {
+  /**
+   * @param {Bot} bot
+   * @param {Logger} [logger]
+   * @param {EventBus} [eventBus]
+   */
+  constructor(bot, logger = undefined, eventBus = undefined) {
+    this.bot = bot;
+    this.logger = logger;
+    this.eventBus = eventBus;
+    this._isBuilding = false;
+  }
+
+  /**
+   * Построить механизм по шаблону
+   * @param {string} templateName
+   * @param {Vec3} [position]
+   * @returns {Promise<boolean>}
+   */
+  async buildMechanism(templateName, position = undefined) {
+    const template = MECHANISM_TEMPLATES[templateName];
+    if (!template) {
+      this.logger?.warn(`[Redstone] Unknown template: ${templateName}`);
+      return false;
+    }
+
+    if (this._isBuilding) {
+      this.logger?.warn('[Redstone] Already building');
+      return false;
+    }
+
+    this._isBuilding = true;
+    const startPos = position || this.bot.entity?.position?.floored();
+
+    if (!startPos) {
+      this._isBuilding = false;
+      return false;
+    }
+
+    this.logger?.info(`[Redstone] Building ${template.name} at ${startPos}`);
+    this.eventBus?.emitEvent('redstone:build_started', { template: templateName, position: startPos });
+
+    try {
+      // Проверяем материалы
+      const hasMaterials = this._checkMaterials(template.materials);
+      if (!hasMaterials) {
+        this.logger?.warn('[Redstone] Insufficient materials');
+        return false;
+      }
+
+      // Строим по слоям
+      for (let y = 0; y < template.layers.length; y++) {
+        const layer = template.layers[y];
+        await this._buildLayer(layer, startPos.offset(0, y, 0));
+      }
+
+      this.logger?.info(`[Redstone] ${template.name} completed`);
+      this.eventBus?.emitEvent('redstone:build_completed', { template: templateName });
+      return true;
+
+    } catch (err) {
+      this.logger?.error('[Redstone] Build failed', { error: err.message });
+      this.eventBus?.emitEvent('redstone:build_failed', { template: templateName, error: err.message });
+      return false;
+    } finally {
+      this._isBuilding = false;
+    }
+  }
+
+  /**
+   * Построить один слой
+   * @param {string[]} layer
+   * @param {Vec3} origin
+   * @private
+   */
+  async _buildLayer(layer, origin) {
+    const blockMap = {
+      'D': 'dirt', 'W': 'water', 'O': 'observer', 'P': 'piston',
+      'R': 'redstone_wire', 'C': 'cobblestone', 'F': 'furnace',
+      'H': 'hopper', 'S': 'stone', 'T': 'redstone_torch', ' ': null
+    };
+
+    for (let z = 0; z < layer.length; z++) {
+      const row = layer[z];
+      for (let x = 0; x < row.length; x++) {
+        const char = row[x];
+        const blockName = blockMap[char];
+        
+        if (!blockName) continue;
+
+        const pos = origin.offset(x, 0, z);
+        await this._placeBlock(blockName, pos);
+      }
+    }
+  }
+
+  /**
+   * Разместить блок
+   * @param {string} blockName
+   * @param {Vec3} position
+   * @private
+   */
+  async _placeBlock(blockName, position) {
+    try {
+      // Находим блок в инвентаре
+      const item = this.bot.inventory.items().find(i => i.name === blockName);
+      if (!item) {
+        this.logger?.debug(`[Redstone] No ${blockName} in inventory`);
+        return;
+      }
+
+      // Экипируем
+      await this.bot.equip(item, 'hand');
+
+      // Находим опорный блок
+      const refBlock = this.bot.blockAt(position.offset(0, -1, 0));
+      if (!refBlock || refBlock.name === 'air') {
+        // Ставим временный блок
+        await this._placeBlock('dirt', position.offset(0, -1, 0));
+      }
+
+      // Ставим блок
+      const face = { x: 0, y: 1, z: 0 };
+      await this.bot.placeBlock(this.bot.blockAt(position.offset(0, -1, 0)), face);
+
+    } catch (err) {
+      this.logger?.debug(`[Redstone] Failed to place ${blockName}`, { error: err.message });
+    }
+  }
+
+  /**
+   * Проверка наличия материалов
+   * @param {Object} materials
+   * @returns {boolean}
+   * @private
+   */
+  _checkMaterials(materials) {
+    for (const [item, count] of Object.entries(materials)) {
+      const invItem = this.bot.inventory.items().find(i => i.name === item);
+      if (!invItem || invItem.count < count) {
+        this.logger?.debug(`[Redstone] Missing ${count}x ${item}`);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Список доступных шаблонов
+   * @returns {string[]}
+   */
+  getAvailableTemplates() {
+    return Object.keys(MECHANISM_TEMPLATES);
+  }
+
+  /**
+   * Информация о шаблоне
+   * @param {string} name
+   * @returns {Object|null}
+   */
+  getTemplateInfo(name) {
+    return MECHANISM_TEMPLATES[name] || null;
+  }
+}
+
+
+============================================================
+===== FILE: src/survival/FoodRegistry.js =====
+============================================================
+
+/**
+ * @file FoodRegistry.js
+ * @description Таблица пищевой ценности и насыщения (saturation) для продуктов Minecraft
+ */
+
+/** @type {Record<string, { food: number, saturation: number, priority: number, special?: boolean }>} */
+export const FOOD_REGISTRY = Object.freeze({
+
+  golden_carrot: { food: 6, saturation: 14.4, priority: 100 },
+  golden_apple: { food: 4, saturation: 9.6, priority: 95, special: true },
+  cooked_beef: { food: 8, saturation: 12.8, priority: 90 },
+  cooked_porkchop: { food: 8, saturation: 12.8, priority: 90 },
+  cooked_mutton: { food: 6, saturation: 9.6, priority: 80 },
+  cooked_salmon: { food: 6, saturation: 9.6, priority: 80 },
+  cooked_chicken: { food: 6, saturation: 7.2, priority: 75 },
+  cooked_cod: { food: 5, saturation: 6.0, priority: 70 },
+  baked_potato: { food: 5, saturation: 6.0, priority: 70 },
+  bread: { food: 5, saturation: 6.0, priority: 70 },
+  apple: { food: 4, saturation: 2.4, priority: 50 },
+  carrot: { food: 3, saturation: 3.6, priority: 45 },
+  beetroot: { food: 1, saturation: 1.2, priority: 30 },
+  sweet_berries: { food: 2, saturation: 0.4, priority: 25 },
+  melon_slice: { food: 2, saturation: 1.2, priority: 25 },
+  potato: { food: 1, saturation: 0.6, priority: 20 }
+});
+
+/**
+ * Получить характеристики продукта
+ * @param {string} name 
+ */
+export function getFoodStats(name) {
+  return FOOD_REGISTRY[name] || null;
+}
+
+/**
+ * Отсортировать список предметов инвентаря по эффективности еды
+ * @param {Array<{ name: string, count: number }>} items 
+ */
+export function sortFoodByEfficiency(items) {
+  return items
+    .filter(item => FOOD_REGISTRY[item.name])
+    .sort((a, b) => {
+      const statsA = FOOD_REGISTRY[a.name];
+      const statsB = FOOD_REGISTRY[b.name];
+      return (statsB.priority || 0) - (statsA.priority || 0);
+    });
+}
+
+
+
+
+============================================================
+===== FILE: src/survival/SurvivalManager.js =====
+============================================================
+
+/**
+ * @file SurvivalManager.js
+ * @description Менеджер выживания (питание, сон, состояние здоровья/сытости)
+ */
+
+import { EVENTS, THRESHOLDS } from '../config/constants.js';
+import { sortFoodByEfficiency } from './FoodRegistry.js';
+
+/**
+ * @typedef {import('mineflayer').Bot} Bot
+ * @typedef {import('../actions/ActuatorManager.js').ActuatorManager} ActuatorManager
+ * @typedef {import('../core/EventBus.js').EventBus} EventBus
+ * @typedef {import('../logger/Logger.js').Logger} Logger
+ */
+
+export class SurvivalManager {
+  /**
+   * @param {Bot} bot 
+   * @param {ActuatorManager} actuator 
+   * @param {EventBus} eventBus 
+   * @param {Logger} [logger] 
+   * @param {Record<string, any>} [config] 
+   */
+  constructor(bot, actuator, eventBus, logger = undefined, config = {}) {
+    this.bot = bot;
+    this.actuator = actuator;
+    this.eventBus = eventBus;
+    this.logger = logger;
+
+    this.config = {
+      foodThreshold: config.foodThreshold ?? THRESHOLDS.FOOD_THRESHOLD,
+      sleepAtNight: config.sleepAtNight ?? true,
+      activeAtNight: config.activeAtNight ?? false
+    };
+    this.isEating = false;
+    this.isSleeping = false;
+  }
+
+  /**
+   * Подключение слушателей
+   */
+  bind() {
+    if (!this.bot) return;
+
+    this.bot.on('health', () => this.checkHunger());
+    this.bot.on('time', () => this.checkNightAndSleep());
+    this.bot.on('wake', () => {
+      this.isSleeping = false;
+      if (this.logger) {
+        this.logger.info('Bot woke up from bed.');
+      }
+    });
+  }
+
+  /**
+   * Проверка сытости и автоматическое поедание лучший еды
+   */
+  async checkHunger() {
+    if (!this.bot || this.isEating) return;
+
+    const food = this.bot.food;
+    if (food !== undefined && food <= this.config.foodThreshold) {
+      await this.autoEat();
+    }
+  }
+
+  /**
+   * Поиск и поглощение лучшей еды из инвентаря
+   */
+  async autoEat() {
+    if (!this.bot || this.isEating) return;
+    this.isEating = true;
+
+    try {
+      const items = this.bot.inventory.items().map(i => ({ name: i.name, count: i.count, rawItem: /** @type {any} */ (i) }));
+      const bestFoods = sortFoodByEfficiency(items);
+
+      if (bestFoods.length === 0) {
+        if (this.logger) {
+          this.logger.warn('Hunger threshold reached, but NO FOOD found in inventory!');
+        }
+        return;
+      }
+
+      const foodToEat = /** @type {any} */ (bestFoods[0]);
+      if (this.logger) {
+        this.logger.info(`Eating food: ${foodToEat.name} (count: ${foodToEat.count})`);
+      }
+
+      await this.actuator.equip(foodToEat.rawItem, 'hand');
+
+      await this.actuator.consume();
+
+      this.eventBus.emitEvent(EVENTS.SURVIVAL_EAT, { item: foodToEat.name });
+    } catch (err) {
+      const error = /** @type {Error} */ (err);
+      if (this.logger) {
+        this.logger.error('Failed during autoEat execution', { error: error.message });
+      }
+    } finally {
+      this.isEating = false;
+    }
+  }
+
+  /**
+   * Определение ночи и засыпание при необходимости
+   */
+  async checkNightAndSleep() {
+    if (!this.bot || !this.config.sleepAtNight || this.config.activeAtNight || this.isSleeping) return;
+
+    const timeOfDay = this.bot.time?.timeOfDay;
+    // Minecraft night is between 13000 and 23000 ticks
+    const isNight = timeOfDay !== undefined && timeOfDay >= 13000 && timeOfDay <= 23000;
+
+    if (isNight) {
+      await this.trySleep();
+    }
+  }
+
+  /**
+   * Попытка уснуть в ближайшей кровати
+   */
+  async trySleep() {
+    if (!this.bot || this.isSleeping) return;
+
+    const bed = this.bot.findBlock({
+      matching: block => block.name.endsWith('_bed'),
+      maxDistance: 32
+    });
+
+    if (!bed) {
+      if (this.logger) {
+        this.logger.debug('Night detected, but no bed found nearby.');
+      }
+      return;
+    }
+
+    try {
+      this.isSleeping = true;
+      if (this.logger) {
+        this.logger.info(`Sleeping in bed at position ${bed.position}`);
+      }
+      await this.bot.sleep(bed);
+      this.eventBus.emitEvent(EVENTS.SURVIVAL_SLEEP, { bedPosition: bed.position });
+    } catch (err) {
+      const error = /** @type {Error} */ (err);
+      this.isSleeping = false;
+      if (this.logger) {
+        this.logger.warn('Failed to sleep in bed (maybe monsters nearby or obstructed)', { error: error.message });
+      }
+    }
+  }
+
+
+}
+
+
+
+================================================================================
+END OF GROUP - Total characters: 65,381
+Estimated tokens: ~16,345
+================================================================================

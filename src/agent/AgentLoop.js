@@ -41,6 +41,7 @@ export class AgentLoop {
     this.currentGoalId = null;
     this.tickCount = 0;
     this._isExecuting = false;
+    this._paused = false;
 
     /** @type {ReturnType<typeof setTimeout> | null} */
     this._timer = null;
@@ -77,6 +78,33 @@ export class AgentLoop {
   }
 
   /**
+   * Пауза цикла
+   */
+  pause() {
+    this._paused = true;
+    if (this.executor && typeof this.executor.cancel === 'function') {
+      this.executor.cancel();
+    }
+    this.logger?.info('[AgentLoop] Paused.');
+  }
+
+  /**
+   * Возобновление цикла
+   */
+  resume() {
+    this._paused = false;
+    this.logger?.info('[AgentLoop] Resumed.');
+  }
+
+  /**
+   * Проверка состояния паузы
+   * @returns {boolean}
+   */
+  isPaused() {
+    return this._paused;
+  }
+
+  /**
    * Планирование следующего тика
    * @param {number} [delay]
    * @private
@@ -104,7 +132,7 @@ export class AgentLoop {
    * @private
    */
   async _tick() {
-    if (!this.running || this._isExecuting) return;
+    if (!this.running || this._paused || this._isExecuting) return;
     
     this._isExecuting = true;
     this.tickCount++;
