@@ -224,9 +224,29 @@ export class AutoBuilder {
     const halfSize = Math.floor(size / 2);
     
     try {
-      // Вода в центре
-      const waterGoal = { x: cx, y: cy - 1, z: cz };
-      // TODO: поставить воду
+      // Вода в центре - обязательный блок для полива грядок
+      const waterCenter = { x: cx, y: cy - 1, z: cz };
+      const waterBlock = this.bot.blockAt(waterCenter);
+      
+      // Если там не вода, ставим источник воды
+      if (!waterBlock || waterBlock.name !== 'water') {
+        const waterBucket = this.bot.inventory.items().find(i => i.name === 'water_bucket');
+        if (waterBucket) {
+          await this.bot.equip(waterBucket, 'hand');
+          // Копаем яму под воду если нужно
+          if (waterBlock && waterBlock.name !== 'air') {
+            await this.bot.dig(waterBlock);
+          }
+          // Ставим воду (активируем блок под позицией центра)
+          const referenceBlock = this.bot.blockAt({ x: cx, y: cy - 2, z: cz });
+          if (referenceBlock) {
+            await this.bot.activateBlock(referenceBlock);
+            this.logger.info('[AutoBuilder] Water source placed at center');
+          }
+        } else {
+          this.logger.warn('[AutoBuilder] No water bucket available for farm center');
+        }
+      }
       
       // Мотыжим землю вокруг воды
       for (let x = -halfSize; x <= halfSize; x++) {

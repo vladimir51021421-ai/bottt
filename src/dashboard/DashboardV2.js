@@ -379,7 +379,7 @@ export class DashboardV2 {
       <div class="panel">
         <h2>💬 Command</h2>
         <div class="command-input">
-          <input type="text" id="cmdInput" placeholder="Enter command...">
+          <input type="text" id="cmdInput" placeholder="Type command (e.g., /help, farm, mine)...">
           <button onclick="sendCommand()">Send</button>
         </div>
       </div>

@@ -190,15 +190,38 @@ export class CaptchaSolver {
 
   /**
    * Обрабатывает капчу-картинку (если сервер прислал карту с изображением)
-   * Требует LLM с поддержкой Vision (например, LLaVA)
+   * Требует LLM с поддержкой Vision (например, LLaVA через LM Studio)
    * @param {Buffer} imageBuffer 
    * @returns {Promise<string|null>}
    */
   async solveImageCaptcha(imageBuffer) {
-    // TODO: Интеграция с LLM Vision API
-    // LM Studio поддерживает LLaVA и другие vision-модели
-    this.logger.warn('[CaptchaSolver] Image captcha not yet implemented');
-    return null;
+    this.logger.info('[CaptchaSolver] Attempting to solve image captcha with Vision LLM...');
+    
+    // Конвертируем буфер в base64 для отправки в Vision API
+    const base64Image = imageBuffer.toString('base64');
+    
+    try {
+      // Используем UniversalLLMClient с поддержкой vision через LM Studio (LLaVA / Qwen-VL)
+      const visionPrompt = `This is a Minecraft server captcha image. Please read and return ONLY the text or answer shown in the image. If it's a math problem, solve it. Return only the answer, nothing else.`;
+      
+      // LM Studio с vision-моделью поддерживает передачу изображений
+      const response = await this.llm.askWithVision(visionPrompt, 'You are a captcha solver. Return only the exact text or answer from the image.', base64Image);
+      
+      if (response && !response.startsWith('[LLM Error]') && response.length < 50) {
+        this.logger.info(`[CaptchaSolver] Image captcha solved: ${response}`);
+        await this._sendAnswer(response);
+        this.solvedCount++;
+        return response;
+      }
+      
+      this.failedCount++;
+      this.logger.warn('[CaptchaSolver] Vision LLM returned invalid response');
+      return null;
+    } catch (err) {
+      this.logger.error('[CaptchaSolver] Image captcha solve failed', { error: err.message });
+      this.failedCount++;
+      return null;
+    }
   }
 
   /**

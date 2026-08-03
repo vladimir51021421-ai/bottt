@@ -4,6 +4,7 @@
  */
 
 import { UniversalLLMClient } from '../llm/UniversalLLMClient.js';
+import { CropScanner } from '../perception/CropScanner.js';
 
 /**
  * @typedef {import('mineflayer').Bot} Bot
@@ -50,6 +51,7 @@ export class SmartTaskPlanner {
     this.logger = logger;
     this.eventBus = eventBus;
     this.llm = new UniversalLLMClient({}, logger);
+    this.cropScanner = new CropScanner(bot);
     
     /** @type {Array<{id: string, type: string, priority: number, params: Object, createdAt: number}>} */
     this.taskQueue = [];
@@ -234,12 +236,21 @@ export class SmartTaskPlanner {
       }
     }
     
+    // Интеграция с CropScanner для получения реального количества созревших культур
+    let matureCropsNearby = 0;
+    try {
+      const cropScan = this.cropScanner.scan(32);
+      matureCropsNearby = cropScan.mature?.length || 0;
+    } catch (err) {
+      this.logger?.warn('[SmartTaskPlanner] Crop scan failed', { error: err.message });
+    }
+    
     return {
       health: this.bot.health || 20,
       food: this.bot.food || 20,
       inventoryFull: this.bot.inventory?.emptySlotCount() === 0,
       hostileMobsNearby,
-      matureCropsNearby: 0, // TODO: интеграция с CropScanner
+      matureCropsNearby,
       queueLength: this.taskQueue.length,
       currentTask: this.currentTask?.type || null
     };

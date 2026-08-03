@@ -283,6 +283,145 @@ export class UniversalLLMClient {
   }
 
   /**
+   * Отправляет запрос с изображением к LLM (Vision API)
+   * @param {string} prompt 
+   * @param {string} systemPrompt 
+   * @param {string} base64Image - Base64 encoded image
+   * @returns {Promise<string>}
+   */
+  async askWithVision(prompt, systemPrompt = 'Ты — полезный ассистент.', base64Image) {
+    const startTime = Date.now();
+    this._requestCount++;
+
+    try {
+      let response;
+      
+      switch (this.provider) {
+        case 'openai':
+        case 'lmstudio':
+          response = await this._callOpenAICompatibleVision(prompt, systemPrompt, base64Image);
+          break;
+        case 'ollama':
+          response = await this._callOllamaVision(prompt, systemPrompt, base64Image);
+          break;
+        default:
+          response = await this._callOpenAICompatibleVision(prompt, systemPrompt, base64Image);
+      }
+
+      this._totalLatencyMs += Date.now() - startTime;
+      return response;
+      
+    } catch (err) {
+      this._errorCount++;
+      this.logger?.error(`[LLM] Vision request failed (${this.provider})`, { error: err.message });
+      return `[LLM Error]: ${err.message}`;
+    }
+  }
+
+  /**
+   * OpenAI-совместимый API с поддержкой Vision
+   * @param {string} prompt
+   * @param {string} systemPrompt
+   * @param {string} base64Image
+   * @returns {Promise<string>}
+   * @private
+   */
+  async _callOpenAICompatibleVision(prompt, systemPrompt, base64Image) {
+    const payload = {
+      model: this.model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { 
+          role: 'user', 
+          content: [
+            { type: 'text', text: prompt },
+            { type: 'image_url', image_url: { url: `data:image/png;base64,${base64Image}` } }
+          ]
+        }
+      ],
+      temperature: this.temperature,
+      max_tokens: this.maxTokens
+    };
+
+    const headers = {
+      'Content-Type': 'application/json'
+    };
+    
+    if (this.apiKey) {
+      headers['Authorization'] = `Bearer ${this.apiKey}`;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    try {
+      const response = await fetch(this.baseUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(`HTTP ${response.status}: ${errorText.slice(0, 200)}`);
+      }
+
+      const data = await response.json();
+      return data?.choices?.[0]?.message?.content?.trim() || '';
+      
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Ollama API с поддержкой Vision
+   * @param {string} prompt
+   * @param {string} systemPrompt
+   * @param {string} base64Image
+   * @returns {Promise<string>}
+   * @private
+   */
+  async _callOllamaVision(prompt, systemPrompt, base64Image) {
+    const payload = {
+      model: this.model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { 
+          role: 'user', 
+          content: prompt,
+          images: [base64Image]
+        }
+      ],
+      stream: false
+    };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    try {
+      const response = await fetch(this.baseUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(`HTTP ${response.status}: ${errorText.slice(0, 200)}`);
+      }
+
+      const data = await response.json();
+      return data?.message?.content?.trim() || '';
+      
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
    * Проверяет доступность LLM
    * @returns {Promise<boolean>}
    */
